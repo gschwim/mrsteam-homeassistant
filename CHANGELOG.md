@@ -9,6 +9,29 @@ for anyone browsing the repository directly.
 
 ## [Unreleased]
 
+## [0.1.6-gs1] - 2026-12-07
+
+Fork release published from
+[gschwim/mrsteam-homeassistant](https://github.com/gschwim/mrsteam-homeassistant).
+Not in the HACS default store.
+
+### Fixed
+
+- Starting steam now sends the session length as `appSteamTime` (4-digit hex
+  minutes, the same encoding as reported `deviceSteamTime`). The program object
+  has no duration — `add_time` is a timestamp — so a start previously reused
+  whatever length the generator used last.
+- Turning steam off no longer marks the switch off before the generator
+  confirms. If the confirming read still shows it running, stop is sent once
+  more. A newer start or stop cancels that retry.
+
+### Added
+
+- Session minutes number (1–60) for the next start. Once set, that length is
+  sent on every start and restored after a restart. Until then, a trailing
+  duration in the selected program name (for example `115F/60m`) is used.
+  With neither, `appSteamTime` is omitted and the previous length is kept.
+
 ## [0.1.5] - 2026-10-22
 
 ### Changed
@@ -85,7 +108,8 @@ for anyone browsing the repository directly.
 - Config flow with sign-in and device selection, plus a poll-interval option.
 - HACS and hassfest validation workflow.
 
-[Unreleased]: https://github.com/pedantique/mrsteam-homeassistant/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.6-gs1...HEAD
+[0.1.6-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.6-gs1
 [0.1.5]: https://github.com/pedantique/mrsteam-homeassistant/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/pedantique/mrsteam-homeassistant/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/pedantique/mrsteam-homeassistant/compare/v0.1.2...v0.1.3

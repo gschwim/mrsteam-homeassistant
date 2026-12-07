@@ -36,6 +36,9 @@ MIN_SCAN_INTERVAL = 20
 # ---------------------------------------------------------------------------
 DESIRED_STEAM = "steam"
 KEY_APP_STEAM_STATUS = "appSteamStatus"  # bool: True=start, False=stop
+# 4-digit hex minutes, the same encoding as reported deviceSteamTime
+# (20 -> "0014", 60 -> "003C"). The program object has no duration.
+KEY_APP_STEAM_TIME = "appSteamTime"
 KEY_APP_PROGRAM = "appProgram"  # program name, e.g. "default", "25@45"
 
 R_STEAM_STATUS = "deviceSteamStatus"  # hex str; "0001"=on, "0000"=off
@@ -66,5 +69,10 @@ SHOWER_OFF = "0000"
 
 STEAM_ON = "0001"
 STEAM_OFF = "0000"
+
+# Next-start session length (appSteamTime). Programs in use are named like
+# "115F/60m"; values outside this range are not sent.
+MIN_SESSION_MINUTES = 1
+MAX_SESSION_MINUTES = 60
 
 DEFAULT_PROGRAM = "default"

@@ -34,7 +34,10 @@ from .const import (
     IOT_ENDPOINT,
     KEY_APP_PROGRAM,
     KEY_APP_STEAM_STATUS,
+    KEY_APP_STEAM_TIME,
     LOGIN_PROVIDER,
+    MAX_SESSION_MINUTES,
+    MIN_SESSION_MINUTES,
     REGION,
     REST_BASE,
     USER_POOL_ID,
@@ -64,6 +67,23 @@ class MrSteamAuthError(Exception):
 
 class MrSteamError(Exception):
     """Generic MrSteam API error."""
+
+
+def format_app_steam_time(minutes: int) -> str:
+    """Encode a session length the way reported ``deviceSteamTime`` is encoded.
+
+    Whole minutes become 4-digit uppercase hex: 20 -> ``0014``, 60 -> ``003C``.
+    """
+    if isinstance(minutes, bool) or not isinstance(minutes, int):
+        raise MrSteamError(
+            f"Session length must be a whole number of minutes, got {minutes!r}"
+        )
+    if not MIN_SESSION_MINUTES <= minutes <= MAX_SESSION_MINUTES:
+        raise MrSteamError(
+            "Session length must be "
+            f"{MIN_SESSION_MINUTES}-{MAX_SESSION_MINUTES} minutes"
+        )
+    return f"{minutes:04X}"
 
 
 @dataclass
@@ -281,6 +301,7 @@ class MrSteamClient:
         *,
         steam_status: bool | None = None,
         program: dict[str, Any] | str | None = None,
+        steam_time: int | None = None,
         timeout: float = 8.0,
     ) -> None:
         """Write desired steam state in a short burst (start/stop/program).
@@ -288,12 +309,19 @@ class MrSteamClient:
         ``program`` may be the string ``"default"`` or a full program object
         from ``reported.devices.deviceProgramList``; both are accepted when the
         command is published from an app-*-dev client (see class docstring).
+
+        ``steam_time`` is the session length in minutes, written as
+        ``appSteamTime``. Omit it to leave the generator's previous length
+        unchanged. The program object does not carry a duration (``add_time``
+        is a timestamp), so a start that needs a specific length must pass this.
         """
         steam: dict[str, Any] = {}
         if steam_status is not None:
             steam[KEY_APP_STEAM_STATUS] = steam_status
         if program is not None:
             steam[KEY_APP_PROGRAM] = program
+        if steam_time is not None:
+            steam[KEY_APP_STEAM_TIME] = format_app_steam_time(steam_time)
         # The device only acts on desired changes that carry this clientToken
         # (it marks the write as an app command rather than its own echo).
         payload = json.dumps(

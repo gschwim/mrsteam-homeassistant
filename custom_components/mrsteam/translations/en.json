@@ -48,6 +48,9 @@
   "entity": {
     "sensor": {
       "remaining_time": { "name": "Remaining time" }
+    },
+    "number": {
+      "session_minutes": { "name": "Session minutes" }
     }
   }
 }

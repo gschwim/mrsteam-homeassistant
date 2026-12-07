@@ -18,19 +18,32 @@ supported by MrSteam / Feel Good Inc._
 
 - **Switch**—start / stop steam
 - **Select**—choose a program (`default`, plus programs you've created in the app)
+- **Number**—session minutes for the next start (1–60). If you never set it, a
+  duration at the end of the selected program name (`115F/60m`) is used
 - **Sensors**—remaining time, session length, steam temperature, room
   temperature, aroma level
 - **Binary sensors**—steaming (running), water
 
 ## Installation (HACS)
 
-1. In **HACS**, search for **MrSteam iSteamX** and install it. (If it does not
-   appear yet, add this repository as a HACS **custom repository** with category
-   **Integration**, then install it.)
-2. Restart Home Assistant.
-3. **Settings → Devices & Services → Add Integration → MrSteam iSteamX.**
-4. Enter your MrSteam app **email** and **password**. If prompted, pick your
-   generator. (Model number defaults to `SU-70`; change it if yours differs.)
+Release **v0.1.6-gs1** of this fork
+([gschwim/mrsteam-homeassistant](https://github.com/gschwim/mrsteam-homeassistant))
+sends the session length on start and confirms a stop against the generator. It
+is not the copy in the HACS default store.
+
+1. If MrSteam iSteamX from the default store is already installed, remove that
+   repository in HACS first. Both use the `mrsteam` domain, so only one can
+   occupy `custom_components/mrsteam`. The Home Assistant config entry can stay.
+2. In **HACS → Integrations**, open the menu and choose **Custom repositories**.
+   Add `https://github.com/gschwim/mrsteam-homeassistant` with category
+   **Integration**.
+3. Install **MrSteam iSteamX** and select release **v0.1.6-gs1**.
+4. Restart Home Assistant.
+5. If this is a new install, go to **Settings → Devices & Services → Add
+   Integration → MrSteam iSteamX** and enter your MrSteam app **email** and
+   **password**. If prompted, pick your generator. (Model number defaults to
+   `SU-70`; change it if yours differs.) If the config entry is already there,
+   reload the integration instead.
 
 ### About your credentials
 
@@ -63,8 +76,31 @@ Practical implications:
 
 - Increase **Poll interval** (integration Options) to reduce the read churn.
   Default is 60 s; minimum 20 s.
-- Status in HA can be up to one poll interval stale. After a command the switch
-  updates optimistically and a confirming read follows a few seconds later.
+- Status in HA can be up to one poll interval stale. A start updates the switch
+  immediately, then a confirming read runs about 15 seconds later (sooner would
+  bump the wall unit off the cloud while it is applying the command). A stop
+  leaves the switch on until the generator reports off. If that read still
+  shows it running, stop is sent once more.
+
+## Session length
+
+The generator does not take a duration from the program. `add_time` on a
+program object is a timestamp, so a start that only writes `appSteamStatus`
+and `appProgram` repeats the previous session length.
+
+When a length is known, a start also writes `appSteamTime` as 4-digit
+hexadecimal minutes, the same encoding as reported `deviceSteamTime`
+(`20` is `0014`, `60` is `003C`). The length is chosen as follows:
+
+1. **Session minutes**, once you have set that number. The value is remembered
+   across restarts and is used even if the program name names a different length.
+2. Otherwise a duration at the end of the selected program name, such as
+   `115F/60m`, `30 min`, or `45 minutes`.
+3. Otherwise `appSteamTime` is left out and the generator keeps its previous length.
+
+The number is the length of the *next* start. It does not change a session that
+is already running. The **Session length** sensor still shows the length the
+generator last reported.
 
 ## Why this integration exists
 
