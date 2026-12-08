@@ -34,6 +34,8 @@ from .const import (
     MIN_SESSION_MINUTES,
     MIN_TARGET_F,
     R_PROGRAM_LIST,
+    R_STEAM_ALERT,
+    R_STEAM_H20,
     R_STEAM_STATUS,
     R_STEAM_TEMP,
     R_STEAM_TIME,
@@ -158,7 +160,63 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         desired = (state.get("desired") or {}).get("steam") or {}
         self._last_shadow_read = time.monotonic()
         self._log_shadow("coordinator poll", reported)
+        self._note_reported(reported)
         return {"reported": reported, "desired": desired, "version": doc.get("version")}
+
+    def _log_diag_changes(self, reported: dict[str, Any]) -> None:
+        """WARNING when generator water or the alert code changes.
+
+        Neither field is documented as the auto-flush. pedantique exposes
+        deviceSteamH20 as a bool for water in the generator tank and says the
+        polarity (present vs low) is unconfirmed. deviceSteamAlert is only a
+        raw hex string in the shadow; keepir and the pedantique sources do not
+        define it. steamMaxTemp is a separate raw diagnostic already exposed.
+        """
+        if not self.data:
+            return
+        previous = self.reported
+        old_water = previous.get(R_STEAM_H20)
+        new_water = reported.get(R_STEAM_H20)
+        if old_water != new_water:
+            _LOGGER.warning(
+                "%s %s deviceSteamH20 %r -> %r",
+                self._stamp(),
+                self.device.name,
+                old_water,
+                new_water,
+            )
+        old_alert = previous.get(R_STEAM_ALERT)
+        new_alert = reported.get(R_STEAM_ALERT)
+        if old_alert != new_alert:
+            _LOGGER.warning(
+                "%s %s deviceSteamAlert %r -> %r",
+                self._stamp(),
+                self.device.name,
+                old_alert,
+                new_alert,
+            )
+
+    def _note_reported(self, reported: dict[str, Any]) -> None:
+        """Cancel deferred writes when a read shows steam off."""
+        self._log_diag_changes(reported)
+        status = reported.get(R_STEAM_STATUS)
+        if status in (None, STEAM_ON):
+            return
+        if self._started_at is None and not self._followup_active():
+            return
+        _LOGGER.warning(
+            "%s %s steam reported %s; cancelling deferred writes",
+            self._stamp(),
+            self.device.name,
+            status,
+        )
+        self._started_at = None
+        self._apply_token += 1
+        task = self._followup
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+            self._followup = None
 
     def _log_shadow(self, why: str, reported: dict[str, Any]) -> None:
         _LOGGER.info(
@@ -418,6 +476,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         desired = (state.get("desired") or {}).get("steam") or {}
         self._last_shadow_read = time.monotonic()
         self._log_shadow("explicit", reported)
+        self._note_reported(reported)
         return {
             "reported": reported,
             "desired": desired,
@@ -447,9 +506,29 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await asyncio.sleep(wait)
         return self._token_ok(token)
 
+    def _abort_write_if_off(self, what: str) -> bool:
+        """True when a deferred settings write must not be sent."""
+        if self._shutting_down():
+            return True
+        status = self.reported.get(R_STEAM_STATUS)
+        if status == STEAM_ON:
+            return False
+        _LOGGER.warning(
+            "%s %s abort %s; steam is %s",
+            self._stamp(),
+            self.device.name,
+            what,
+            status,
+        )
+        self._started_at = None
+        self._apply_token += 1
+        return True
+
     async def _send_time(self, minutes: int) -> bool:
+        if self._abort_write_if_off(f"appSteamTime {minutes} min"):
+            return False
         _LOGGER.info(
-            "%s %s write appSteamTime %s min (%s) appSteamStatus=true",
+            "%s %s write appSteamTime %s min (%s) without appSteamStatus",
             self._stamp(),
             self.device.name,
             minutes,
@@ -458,7 +537,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             await self._send_command(
                 lambda m=minutes: self.client.update_desired(
-                    self.device.thing_name, steam_status=True, steam_time=m
+                    self.device.thing_name, steam_time=m
                 )
             )
         except HomeAssistantError:
@@ -473,8 +552,10 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _send_temp(self, temp_f: int, wire: int | str) -> bool:
         # WARNING so the exact payload shows in Home Assistant's default log.
+        if self._abort_write_if_off(f"appSteamTemp {temp_f} F wire={wire!r}"):
+            return False
         _LOGGER.warning(
-            "%s %s write appSteamTemp %s F wire=%r appSteamStatus=true",
+            "%s %s write appSteamTemp %s F wire=%r without appSteamStatus",
             self._stamp(),
             self.device.name,
             temp_f,
@@ -484,7 +565,6 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._send_command(
                 lambda w=wire: self.client.update_desired(
                     self.device.thing_name,
-                    steam_status=True,
                     steam_temp_wire=w,
                 )
             )
@@ -714,6 +794,9 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._token_ok(token):
             return
         data = await self._read_shadow()
+        if not self._token_ok(token):
+            # A reported-off reading already cancelled the deferred writes.
+            return
         if data is None:
             _LOGGER.warning(
                 "%s %s status check at t+%ss failed; session writes still wait until t+%ss",
@@ -725,23 +808,14 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             self.async_set_updated_data(data)
             status = data["reported"].get(R_STEAM_STATUS)
-            if status == STEAM_ON:
-                _LOGGER.info(
-                    "%s %s status check deviceSteamStatus=%s",
-                    self._stamp(),
-                    self.device.name,
-                    status,
-                )
-            else:
-                _LOGGER.warning(
-                    "%s %s status check deviceSteamStatus=%s (not %s); "
-                    "session writes still wait until t+%ss",
-                    self._stamp(),
-                    self.device.name,
-                    status,
-                    STEAM_ON,
-                    _START_SETTLE_S,
-                )
+            _LOGGER.info(
+                "%s %s status check deviceSteamStatus=%s",
+                self._stamp(),
+                self.device.name,
+                status,
+            )
+            if status != STEAM_ON:
+                return
         remain = (started + _START_SETTLE_S) - time.monotonic()
         if remain > 0:
             _LOGGER.info(

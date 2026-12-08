@@ -26,6 +26,7 @@ from .const import (
     R_SHOWER_CURRENT_TEMP,
     R_SHOWER_TEMP,
     R_SHOWER_TIME,
+    R_STEAM_ALERT,
     R_STEAM_MAX_TEMP,
     R_STEAM_REMAIN,
     R_STEAM_TEMP,
@@ -138,6 +139,20 @@ SENSORS: tuple[MrSteamSensorDescription, ...] = (
         value_fn=lambda r: _room_c(r.get(R_ROOM_TEMP)),
     ),
     # steamMaxTemp encoding isn't confidently known; expose as a raw diagnostic.
+    # deviceSteamAlert is an undocumented hex string. Logged on change so a
+    # flush cycle can be compared with it after a session ends.
+    MrSteamSensorDescription(
+        key="steam_alert",
+        translation_key="steam_alert",
+        name="Steam alert code",
+        icon="mdi:alert-circle-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda r: (
+            None
+            if r.get(R_STEAM_ALERT) in (None, "")
+            else str(r.get(R_STEAM_ALERT))
+        ),
+    ),
     MrSteamSensorDescription(
         key="max_temp_raw",
         name="Max temp (raw)",

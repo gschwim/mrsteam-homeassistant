@@ -22,11 +22,12 @@ supported by MrSteam / Feel Good Inc._
   (70–120 °F). Both are restored after a restart
 - **Sensors**—remaining time, session length, target temperature, room
   temperature, aroma level
-- **Binary sensors**—steaming (running), water
+- **Binary sensors**—steaming (running), generator water (diagnostic)
+- **Sensor**—steam alert code (diagnostic, raw `deviceSteamAlert`)
 
 ## Installation (HACS)
 
-Release **v0.1.10-gs1** of this fork
+Release **v0.1.11-gs1** of this fork
 ([gschwim/mrsteam-homeassistant](https://github.com/gschwim/mrsteam-homeassistant))
 waits 90 seconds after start before writing session length, and confirms a
 stop. It is not the copy in the HACS default store.
@@ -37,7 +38,7 @@ stop. It is not the copy in the HACS default store.
 2. In **HACS → Integrations**, open the menu and choose **Custom repositories**.
    Add `https://github.com/gschwim/mrsteam-homeassistant` with category
    **Integration**.
-3. Install **MrSteam iSteamX** and select release **v0.1.10-gs1**.
+3. Install **MrSteam iSteamX** and select release **v0.1.11-gs1**.
 4. Restart Home Assistant.
 5. If this is a new install, go to **Settings → Devices & Services → Add
    Integration → MrSteam iSteamX** and enter your MrSteam app **email** and
@@ -98,7 +99,10 @@ neighbor. The first try matches the type of reported `deviceSteamTemp`
 and the last is 4-digit hex of the same raw number (`113 °F` → raw `810`,
 then `"0810"`, then `"032A"`). A miss waits 45 seconds between tries. That
 resend is a warning, so it shows in the default log. Changing session minutes or target temperature in the first 90
-seconds waits for that write. Later changes are sent the same way.
+seconds waits for that write. Later changes are sent the same way. A
+session-length or temperature write never includes `appSteamStatus`. Only the
+steam switch sends that. If you turn steam off, or a read shows the generator
+off, every deferred write is cancelled.
 
 Home Assistant hides INFO logs unless you raise this integration's logger.
 Mismatches are warnings and show up on their own. For the `t+` trace of each

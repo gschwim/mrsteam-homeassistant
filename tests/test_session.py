@@ -270,7 +270,9 @@ async def test_start_sends_program_then_time_after_steam_is_on(
     assert "steam_time" not in calls[0]
     assert "steam_temp" not in calls[0]
     assert [call["steam_time"] for call in calls[1:]] == [60]
-    assert all(call["steam_status"] is True and "program" not in call for call in calls[1:])
+    assert all(
+        "steam_status" not in call and "program" not in call for call in calls[1:]
+    )
     assert coordinator.reported[R_STEAM_TIME] == "003C"
 
 
@@ -313,15 +315,52 @@ async def test_time_is_retried_once_when_the_generator_keeps_the_old_length(
     assert "not confirmed at 60 minutes" in caplog.text
 
 
-async def test_start_still_sends_time_when_the_status_check_is_off(
+async def test_status_check_off_cancels_deferred_writes(
     hass: HomeAssistant, mrsteam, fast_sleep, caplog
 ):
     coordinator, client = mrsteam()
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
-    times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
-    assert times[0:1] == [60]
-    assert "not 0001" in caplog.text
+    assert all("steam_time" not in call for call in _calls(client))
+    assert all(call.get("steam_status") is not True or "program" in call for call in _calls(client))
+    assert "cancelling deferred writes" in caplog.text
+
+
+async def test_stop_at_60s_sends_no_session_write_afterward(
+    hass: HomeAssistant, mrsteam, monkeypatch
+):
+    clock = {"t": 1_000_000.0}
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    def _monotonic() -> float:
+        return clock["t"]
+
+    async def _sleep(seconds: float) -> None:
+        start = coordinator._started_at
+        if start is not None and clock["t"] < start + 60 <= clock["t"] + seconds:
+            clock["t"] = start + 60
+            entered.set()
+            await release.wait()
+            return
+        clock["t"] += seconds
+
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.time.monotonic", _monotonic
+    )
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
+    )
+    coordinator, client = mrsteam()
+    _live_device(client)
+    await coordinator.async_set_steam(True)
+    await entered.wait()
+    await coordinator.async_set_steam(False)
+    release.set()
+    await hass.async_block_till_done()
+    assert all("steam_time" not in call for call in _calls(client))
+    assert all("steam_temp_wire" not in call for call in _calls(client))
+    assert [call.get("steam_status") for call in _calls(client)] == [True, False]
 
 
 async def test_start_waits_until_90s_before_the_time_write(

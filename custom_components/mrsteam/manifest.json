@@ -12,5 +12,5 @@
     "boto3>=1.34",
     "awsiotsdk>=1.21.0"
   ],
-  "version": "0.1.10-gs1"
+  "version": "0.1.11-gs1"
 }

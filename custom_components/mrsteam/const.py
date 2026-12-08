@@ -40,9 +40,9 @@ KEY_APP_STEAM_STATUS = "appSteamStatus"  # bool: True=start, False=stop
 # (20 -> "0014", 60 -> "003C"). Accepted only once the generator is steaming,
 # and only when the value changes. The program object has no duration.
 KEY_APP_STEAM_TIME = "appSteamTime"
-# Integer (deg F - 32) * 10. 115 F -> 830, matching reported deviceSteamTemp.
-# Same change-while-steaming rule as appSteamTime. A steam block without
-# appSteamStatus true is treated as off.
+# Integer or decimal string, (deg F - 32) * 10. 115 F -> 830, matching
+# reported deviceSteamTemp. Settings writes must NOT include appSteamStatus;
+# only the explicit start and stop commands may set that field.
 KEY_APP_STEAM_TEMP = "appSteamTemp"
 KEY_APP_PROGRAM = "appProgram"  # program name, e.g. "default", "25@45"
 
@@ -51,7 +51,8 @@ R_STEAM_TIME = "deviceSteamTime"  # hex str minutes (session length)
 R_STEAM_REMAIN = "deviceSteamRemainTime"  # hex str minutes remaining
 R_STEAM_TEMP = "deviceSteamTemp"  # decimal (deg F - 32) * 10; "830" = 115 F
 R_ROOM_TEMP = "deviceRoomTemp"  # hex str, tenths of a degree
-R_STEAM_H20 = "deviceSteamH20"  # bool: water present
+R_STEAM_H20 = "deviceSteamH20"  # bool: generator water; polarity unconfirmed
+R_STEAM_ALERT = "deviceSteamAlert"  # hex string; meaning not documented
 R_AROMA = "deviceAromaStatus"  # int
 R_TEMP_UNIT = "deviceTempUnit"  # 1=Fahrenheit, 2=Celsius
 R_STEAM_MAX_TEMP = "steamMaxTemp"  # hex str

@@ -9,6 +9,31 @@ for anyone browsing the repository directly.
 
 ## [Unreleased]
 
+## [0.1.11-gs1] - 2026-12-08
+
+Fork release. v0.1.10-gs1 turned the generator back on after it had been
+switched off. The deferred session write still contained `appSteamStatus:
+true`, and the status check at 25 seconds kept those writes queued when it
+saw `0000`.
+
+### Fixed
+
+- Session length and target temperature writes no longer include
+  `appSteamStatus`. Only the steam switch sends start or stop.
+- Turning steam off cancels every deferred, settle, and retry task.
+- A shadow read that shows steam off does the same, including the 25-second
+  status check. A deferred write also checks the latest status and aborts
+  if steam is off.
+
+### Added
+
+- Diagnostic **Steam alert code** sensor (`deviceSteamAlert`, raw hex).
+  pedantique and keepir do not document this field.
+- **Generator water** (`deviceSteamH20`) was already exposed. It is now
+  diagnostic. pedantique describes it as a generator-tank bool and leaves the
+  polarity (present vs low-water) unconfirmed; it is not documented as the
+  auto-flush. Changes in either field are logged at WARNING with a timestamp.
+
 ## [0.1.10-gs1] - 2026-12-08
 
 Fork release. Session time from v0.1.9-gs1 stuck (`41` → `0029`). Target
@@ -192,7 +217,8 @@ Not in the HACS default store.
 - Config flow with sign-in and device selection, plus a poll-interval option.
 - HACS and hassfest validation workflow.
 
-[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.10-gs1...HEAD
+[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.11-gs1...HEAD
+[0.1.11-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.11-gs1
 [0.1.10-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.10-gs1
 [0.1.9-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.9-gs1
 [0.1.8-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.8-gs1

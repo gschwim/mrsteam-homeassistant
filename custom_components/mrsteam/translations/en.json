@@ -48,7 +48,8 @@
   "entity": {
     "sensor": {
       "remaining_time": { "name": "Remaining time" },
-      "target_temperature": { "name": "Target temperature" }
+      "target_temperature": { "name": "Target temperature" },
+      "steam_alert": { "name": "Steam alert code" }
     },
     "number": {
       "session_minutes": { "name": "Session minutes" },
