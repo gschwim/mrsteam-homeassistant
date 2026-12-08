@@ -9,6 +9,22 @@ for anyone browsing the repository directly.
 
 ## [Unreleased]
 
+## [0.1.9-gs1] - 2026-12-08
+
+Fork release. v0.1.8-gs1 wrote a neighbor minute first (41 requested, 42
+applied as `002A`) and the real write two seconds later was ignored. A single
+write of the real value is accepted even when that value is already desired.
+
+### Fixed
+
+- Session length and target temperature are one write of the real value, with
+  `appSteamStatus: true`. A confirm mismatch resends that same value. There is
+  no neighbor or nudge write.
+- A confirm mismatch is a warning, so it shows in Home Assistant's default log.
+  The `t+` trace of each write and read stays at INFO. Set
+  `logger: custom_components.mrsteam: info` to see it. Each finished attempt
+  also logs one INFO summary line.
+
 ## [0.1.8-gs1] - 2026-12-08
 
 Fork release. v0.1.7-gs1 wrote session time about 23–35 seconds after start;
@@ -158,7 +174,8 @@ Not in the HACS default store.
 - Config flow with sign-in and device selection, plus a poll-interval option.
 - HACS and hassfest validation workflow.
 
-[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.8-gs1...HEAD
+[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.9-gs1...HEAD
+[0.1.9-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.9-gs1
 [0.1.8-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.8-gs1
 [0.1.7-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.7-gs1
 [0.1.6-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.6-gs1

@@ -53,12 +53,9 @@ _POST_COMMAND_DELAY = 15
 _START_SETTLE_S = 90
 _STATUS_CHECK_S = 25
 _QUIET_AFTER_WRITE_S = 15
-_NUDGE_GAP_S = 2
 _SECOND_LOOK_S = 10
 _RETRY_GAP_S = 45
 _MAX_ATTEMPTS = 3
-# appSteamTemp nudge is ±10 raw units, which is ±1 °F on the (F-32)*10 scale.
-_TEMP_NUDGE_RAW = 10
 
 
 def _whole_in_range(value: int | float, low: int, high: int, label: str) -> int:
@@ -71,13 +68,6 @@ def _whole_in_range(value: int | float, low: int, high: int, label: str) -> int:
     if not low <= whole <= high:
         raise HomeAssistantError(f"{label} must be {low}-{high}")
     return whole
-
-
-def _neighbor(value: int, low: int, high: int) -> int:
-    """A different in-range value so the controller sees a shadow change."""
-    if value < high:
-        return value + 1
-    return value - 1
 
 
 class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -430,13 +420,11 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "version": doc.get("version") if isinstance(doc, dict) else None,
         }
 
-    async def _send_time(self, minutes: int, *, nudge: bool) -> bool:
-        role = "nudge" if nudge else "value"
+    async def _send_time(self, minutes: int) -> bool:
         _LOGGER.info(
-            "%s %s write appSteamTime %s %s min (%s) appSteamStatus=true",
+            "%s %s write appSteamTime %s min (%s) appSteamStatus=true",
             self._stamp(),
             self.device.name,
-            role,
             minutes,
             format_app_steam_time(minutes),
         )
@@ -456,14 +444,12 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         return True
 
-    async def _send_temp(self, temp_f: int, *, nudge: bool) -> bool:
-        role = "nudge" if nudge else "value"
+    async def _send_temp(self, temp_f: int) -> bool:
         raw = (temp_f - 32) * 10
         _LOGGER.info(
-            "%s %s write appSteamTemp %s %s F (raw %s) appSteamStatus=true",
+            "%s %s write appSteamTemp %s F (raw %s) appSteamStatus=true",
             self._stamp(),
             self.device.name,
-            role,
             temp_f,
             raw,
         )
@@ -482,12 +468,6 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return False
         return True
-
-    def _nudge_temp_f(self, temp_f: int) -> int:
-        """Neighbor setpoint ±10 raw (±1 °F), kept inside 70–120."""
-        if temp_f < MAX_TARGET_F:
-            return temp_f + (_TEMP_NUDGE_RAW // 10)
-        return temp_f - (_TEMP_NUDGE_RAW // 10)
 
     async def _look_twice(
         self,
@@ -518,33 +498,40 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             self.async_set_updated_data(data)
             ok = matches(data["reported"])
-            _LOGGER.info(
-                "%s %s result %s look %s want %s -> %s",
+            detail = (
+                f"deviceSteamTime={data['reported'].get(R_STEAM_TIME)} "
+                f"deviceSteamTemp={data['reported'].get(R_STEAM_TEMP)}"
+            )
+            if ok:
+                _LOGGER.info(
+                    "%s %s result %s look %s want %s -> match (%s)",
+                    self._stamp(),
+                    self.device.name,
+                    label,
+                    look,
+                    want,
+                    detail,
+                )
+                return True
+            # WARNING is what Home Assistant shows at the default log level.
+            _LOGGER.warning(
+                "%s %s result %s look %s want %s -> mismatch (%s)",
                 self._stamp(),
                 self.device.name,
                 label,
                 look,
                 want,
-                "match" if ok else "mismatch",
+                detail,
             )
-            if ok:
-                return True
         return False
 
     async def _apply_minutes(self, minutes: int, token: int) -> None:
-        """Nudge by one minute, then set the length. Up to 3 attempts."""
+        """One write of the real length. A retry sends that same value again."""
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             if not self._token_ok(token):
                 return
             minutes = self._session_minutes
-            nudge = _neighbor(minutes, MIN_SESSION_MINUTES, MAX_SESSION_MINUTES)
-            if not await self._send_time(nudge, nudge=True):
-                return
-            await asyncio.sleep(_NUDGE_GAP_S)
-            if not self._token_ok(token):
-                return
-            minutes = self._session_minutes
-            if not await self._send_time(minutes, nudge=False):
+            if not await self._send_time(minutes):
                 return
             self._mark_quiet(_QUIET_AFTER_WRITE_S)
             await asyncio.sleep(_QUIET_AFTER_WRITE_S)
@@ -557,6 +544,13 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if await self._look_twice(
                 token, "deviceSteamTime", f"{minutes} min", _matches
             ):
+                _LOGGER.info(
+                    "%s %s summary session length %s min confirmed on attempt %s",
+                    self._stamp(),
+                    self.device.name,
+                    minutes,
+                    attempt,
+                )
                 return
             if attempt == _MAX_ATTEMPTS:
                 _LOGGER.warning(
@@ -568,17 +562,18 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 return
             _LOGGER.info(
-                "%s %s session length mismatch; attempt %s in %ss",
+                "%s %s session length mismatch; resending %s min in %ss (attempt %s)",
                 self._stamp(),
                 self.device.name,
-                attempt + 1,
+                minutes,
                 _RETRY_GAP_S,
+                attempt + 1,
             )
             self._mark_quiet(_RETRY_GAP_S)
             await asyncio.sleep(_RETRY_GAP_S)
 
     async def _apply_temp(self, temp_f: int, token: int) -> None:
-        """Nudge the raw setpoint by 10, then set it. Up to 3 attempts."""
+        """One write of the real setpoint. A retry sends that same value again."""
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             if not self._token_ok(token):
                 return
@@ -593,16 +588,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     temp_f,
                 )
                 return
-            nudge = self._nudge_temp_f(temp_f)
-            if not await self._send_temp(nudge, nudge=True):
-                return
-            await asyncio.sleep(_NUDGE_GAP_S)
-            if not self._token_ok(token):
-                return
-            if self._target_f is None:
-                return
-            temp_f = self._target_f
-            if not await self._send_temp(temp_f, nudge=False):
+            if not await self._send_temp(temp_f):
                 return
             self._mark_quiet(_QUIET_AFTER_WRITE_S)
             await asyncio.sleep(_QUIET_AFTER_WRITE_S)
@@ -616,6 +602,13 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if await self._look_twice(
                 token, "deviceSteamTemp", f"{temp_f} F", _matches
             ):
+                _LOGGER.info(
+                    "%s %s summary target %s F confirmed on attempt %s",
+                    self._stamp(),
+                    self.device.name,
+                    temp_f,
+                    attempt,
+                )
                 return
             if attempt == _MAX_ATTEMPTS:
                 _LOGGER.warning(
@@ -629,11 +622,12 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 return
             _LOGGER.info(
-                "%s %s target mismatch; attempt %s in %ss",
+                "%s %s target mismatch; resending %s F in %ss (attempt %s)",
                 self._stamp(),
                 self.device.name,
-                attempt + 1,
+                temp_f,
                 _RETRY_GAP_S,
+                attempt + 1,
             )
             self._mark_quiet(_RETRY_GAP_S)
             await asyncio.sleep(_RETRY_GAP_S)

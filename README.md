@@ -26,7 +26,7 @@ supported by MrSteam / Feel Good Inc._
 
 ## Installation (HACS)
 
-Release **v0.1.8-gs1** of this fork
+Release **v0.1.9-gs1** of this fork
 ([gschwim/mrsteam-homeassistant](https://github.com/gschwim/mrsteam-homeassistant))
 waits 90 seconds after start before writing session length, and confirms a
 stop. It is not the copy in the HACS default store.
@@ -37,7 +37,7 @@ stop. It is not the copy in the HACS default store.
 2. In **HACS → Integrations**, open the menu and choose **Custom repositories**.
    Add `https://github.com/gschwim/mrsteam-homeassistant` with category
    **Integration**.
-3. Install **MrSteam iSteamX** and select release **v0.1.8-gs1**.
+3. Install **MrSteam iSteamX** and select release **v0.1.9-gs1**.
 4. Restart Home Assistant.
 5. If this is a new install, go to **Settings → Devices & Services → Add
    Integration → MrSteam iSteamX** and enter your MrSteam app **email** and
@@ -89,12 +89,22 @@ Practical implications:
 
 The generator ignores `appSteamTime` and `appSteamTemp` for about the first
 minute and a half after start. A steam block without `appSteamStatus: true` is
-treated as off. At 90 seconds the integration writes a neighbor value, waits 2
-seconds, then writes the real value. It leaves the wall unit alone for 15
-seconds, reads once, and if needed reads once more 10 seconds later. A miss
-waits 45 seconds and tries again, up to 3 times. Changing session minutes or
-target temperature in that first 90 seconds waits for the same write. Later
-changes are sent immediately with the same quiet confirm.
+treated as off. At 90 seconds the integration writes the real value once
+(`appSteamStatus: true` plus `appSteamTime` or `appSteamTemp`). It leaves the
+wall unit alone for 15 seconds, reads once, and if needed reads once more 10
+seconds later. A miss waits 45 seconds and sends that same value again, up to
+3 times. Changing session minutes or target temperature in the first 90
+seconds waits for that write. Later changes are sent the same way.
+
+Home Assistant hides INFO logs unless you raise this integration's logger.
+Mismatches are warnings and show up on their own. For the `t+` trace of each
+write and read, add this to `configuration.yaml` and restart:
+
+```yaml
+logger:
+  logs:
+    custom_components.mrsteam: info
+```
 
 - **Session minutes** defaults to 60 (the generator's own untouched fallback is
   20) and is restored across restarts. It is not read from the program name.

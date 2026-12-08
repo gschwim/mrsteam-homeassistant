@@ -257,7 +257,7 @@ async def test_start_sends_program_then_time_after_steam_is_on(
     assert calls[0]["program"] == _PROGRAM
     assert "steam_time" not in calls[0]
     assert "steam_temp" not in calls[0]
-    assert [call["steam_time"] for call in calls[1:]] == [59, 60]
+    assert [call["steam_time"] for call in calls[1:]] == [60]
     assert all(call["steam_status"] is True and "program" not in call for call in calls[1:])
     assert coordinator.reported[R_STEAM_TIME] == "003C"
 
@@ -271,7 +271,7 @@ async def test_start_also_pushes_a_different_saved_setpoint(
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
     temps = [call.get("steam_temp") for call in _calls(client) if "steam_temp" in call]
-    assert temps == [111, 110]
+    assert temps == [110]
 
 
 async def test_start_leaves_a_matching_setpoint_alone(
@@ -293,7 +293,7 @@ async def test_time_is_retried_once_when_the_generator_keeps_the_old_length(
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
     times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
-    assert times == [59, 60, 59, 60, 59, 60]
+    assert times == [60, 60, 60]
     assert "not confirmed at 60 minutes" in caplog.text
 
 
@@ -304,7 +304,7 @@ async def test_start_still_sends_time_when_the_status_check_is_off(
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
     times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
-    assert times[0:2] == [59, 60]
+    assert times[0:1] == [60]
     assert "not 0001" in caplog.text
 
 
@@ -333,7 +333,6 @@ async def test_start_waits_until_90s_before_the_time_write(
     await hass.async_block_till_done()
     assert slept[0] == pytest.approx(25, abs=0.1)
     assert slept[1] == pytest.approx(65, abs=0.1)
-    assert 2 in slept
     assert 15 in slept
 
 
@@ -368,7 +367,7 @@ async def test_change_during_the_first_90s_uses_the_latest_minutes(
     hold.set()
     await hass.async_block_till_done()
     times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
-    assert times == [46, 45]
+    assert times == [45]
 
 
 async def test_coordinator_poll_does_not_read_during_quiet(mrsteam, fast_sleep):
@@ -397,7 +396,7 @@ async def test_changing_minutes_while_steaming_pushes_the_new_length(
     client.update_desired.side_effect = update_desired
     await coordinator.async_set_session_minutes(45)
     await hass.async_block_till_done()
-    assert [call.get("steam_time") for call in _calls(client)] == [46, 45]
+    assert [call.get("steam_time") for call in _calls(client)] == [45]
     assert all("program" not in call for call in _calls(client))
 
 
@@ -429,7 +428,7 @@ async def test_changing_target_while_steaming_pushes_only_temperature(
     await coordinator.async_set_target_temperature(110)
     await hass.async_block_till_done()
     calls = _calls(client)
-    assert [call.get("steam_temp") for call in calls] == [111, 110]
+    assert [call.get("steam_temp") for call in calls] == [110]
     assert all("steam_time" not in call for call in calls)
     assert coordinator.reported[R_STEAM_TEMP] == "780"
 
