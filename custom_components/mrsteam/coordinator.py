@@ -23,6 +23,7 @@ from .api import (
     decode_hex_minutes,
     decode_setpoint_f,
     format_app_steam_time,
+    temp_wire_attempts,
 )
 from .const import (
     DEFAULT_SESSION_MINUTES,
@@ -100,6 +101,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._followup: asyncio.Task[None] | None = None
         self._quiet_until = 0.0
         self._started_at: float | None = None
+        self._last_shadow_read = 0.0
 
     async def async_shutdown(self) -> None:
         """Cancel a pending confirm before the coordinator stops."""
@@ -154,6 +156,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         state = doc.get("state", {})
         reported = (state.get("reported") or {}).get("devices") or {}
         desired = (state.get("desired") or {}).get("steam") or {}
+        self._last_shadow_read = time.monotonic()
         self._log_shadow("coordinator poll", reported)
         return {"reported": reported, "desired": desired, "version": doc.get("version")}
 
@@ -413,12 +416,36 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         state = doc.get("state", {}) if isinstance(doc, dict) else {}
         reported = (state.get("reported") or {}).get("devices") or {}
         desired = (state.get("desired") or {}).get("steam") or {}
+        self._last_shadow_read = time.monotonic()
         self._log_shadow("explicit", reported)
         return {
             "reported": reported,
             "desired": desired,
             "version": doc.get("version") if isinstance(doc, dict) else None,
         }
+
+    async def _wait_after_shadow_read(self, token: int) -> bool:
+        """Do not publish while the wall unit is still reconnecting.
+
+        A shadow read uses client_id=thingName and knocks the controller off
+        AWS IoT. The session-time write at t+90s works because the previous
+        read was ~65s earlier. A temperature write straight after the time
+        confirm read does not.
+        """
+        if not self._last_shadow_read:
+            return self._token_ok(token)
+        wait = _QUIET_AFTER_WRITE_S - (time.monotonic() - self._last_shadow_read)
+        if wait <= 0:
+            return self._token_ok(token)
+        _LOGGER.warning(
+            "%s %s waiting %.0fs after the shadow read before the next write",
+            self._stamp(),
+            self.device.name,
+            wait,
+        )
+        self._mark_quiet(wait)
+        await asyncio.sleep(wait)
+        return self._token_ok(token)
 
     async def _send_time(self, minutes: int) -> bool:
         _LOGGER.info(
@@ -444,19 +471,21 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         return True
 
-    async def _send_temp(self, temp_f: int) -> bool:
-        raw = (temp_f - 32) * 10
-        _LOGGER.info(
-            "%s %s write appSteamTemp %s F (raw %s) appSteamStatus=true",
+    async def _send_temp(self, temp_f: int, wire: int | str) -> bool:
+        # WARNING so the exact payload shows in Home Assistant's default log.
+        _LOGGER.warning(
+            "%s %s write appSteamTemp %s F wire=%r appSteamStatus=true",
             self._stamp(),
             self.device.name,
             temp_f,
-            raw,
+            wire,
         )
         try:
             await self._send_command(
-                lambda t=temp_f: self.client.update_desired(
-                    self.device.thing_name, steam_status=True, steam_temp=t
+                lambda w=wire: self.client.update_desired(
+                    self.device.thing_name,
+                    steam_status=True,
+                    steam_temp_wire=w,
                 )
             )
         except HomeAssistantError:
@@ -561,19 +590,20 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _MAX_ATTEMPTS,
                 )
                 return
-            _LOGGER.info(
-                "%s %s session length mismatch; resending %s min in %ss (attempt %s)",
+            _LOGGER.warning(
+                "%s %s session length mismatch; resending %s min in %ss (attempt %s of %s)",
                 self._stamp(),
                 self.device.name,
                 minutes,
                 _RETRY_GAP_S,
                 attempt + 1,
+                _MAX_ATTEMPTS,
             )
             self._mark_quiet(_RETRY_GAP_S)
             await asyncio.sleep(_RETRY_GAP_S)
 
     async def _apply_temp(self, temp_f: int, token: int) -> None:
-        """One write of the real setpoint. A retry sends that same value again."""
+        """One write of the real setpoint, after the wall unit has reconnected."""
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             if not self._token_ok(token):
                 return
@@ -588,7 +618,12 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     temp_f,
                 )
                 return
-            if not await self._send_temp(temp_f):
+            if not await self._wait_after_shadow_read(token):
+                return
+            reported = self.reported.get(R_STEAM_TEMP)
+            forms = temp_wire_attempts(temp_f, reported)
+            wire = forms[min(attempt - 1, len(forms) - 1)]
+            if not await self._send_temp(temp_f, wire):
                 return
             self._mark_quiet(_QUIET_AFTER_WRITE_S)
             await asyncio.sleep(_QUIET_AFTER_WRITE_S)
@@ -621,13 +656,14 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.reported.get(R_STEAM_TEMP),
                 )
                 return
-            _LOGGER.info(
-                "%s %s target mismatch; resending %s F in %ss (attempt %s)",
+            _LOGGER.warning(
+                "%s %s target mismatch; resending %s F in %ss (attempt %s of %s)",
                 self._stamp(),
                 self.device.name,
                 temp_f,
                 _RETRY_GAP_S,
                 attempt + 1,
+                _MAX_ATTEMPTS,
             )
             self._mark_quiet(_RETRY_GAP_S)
             await asyncio.sleep(_RETRY_GAP_S)

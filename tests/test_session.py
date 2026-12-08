@@ -28,6 +28,7 @@ from custom_components.mrsteam.api import (
     decode_setpoint_f,
     encode_setpoint_raw,
     format_app_steam_time,
+    temp_wire_attempts,
 )
 from custom_components.mrsteam.const import (
     DOMAIN,
@@ -151,8 +152,11 @@ def _live_device(client: MagicMock, *, accept_time: bool = True, accept_temp: bo
         if accept_time and kwargs.get("steam_time") is not None and "program" not in kwargs:
             box["time"] = format(int(kwargs["steam_time"]), "04X")
             box["status"] = STEAM_ON
-        if accept_temp and kwargs.get("steam_temp") is not None:
-            box["temp"] = str((int(kwargs["steam_temp"]) - 32) * 10)
+        wire = kwargs.get("steam_temp_wire")
+        if accept_temp and wire is not None:
+            text = str(wire)
+            base = 16 if any(c in text.upper() for c in "ABCDEF") else 10
+            box["temp"] = str(int(text, base))
             box["status"] = STEAM_ON
 
     client.get_shadow.side_effect = get_shadow
@@ -237,6 +241,14 @@ def test_update_desired_start_omits_time_and_temperature():
     assert steam == {KEY_APP_STEAM_STATUS: True, KEY_APP_PROGRAM: _PROGRAM}
 
 
+def test_temp_wire_matches_reported_type_then_tries_other_forms():
+    # 113 F -> raw 810. Reported "830" is a 3-digit decimal string.
+    assert temp_wire_attempts(113, "830") == ["810", "0810", "032A"]
+    # An int report keeps the first write an int, like keepir's payload.
+    assert temp_wire_attempts(113, 830) == [810, "0810", "032A"]
+    assert temp_wire_attempts(115, None)[0] == 830
+
+
 def test_target_sensor_uses_fahrenheit_and_keeps_its_key():
     sensor = next(item for item in SENSORS if item.key == "steam_temperature")
     assert sensor.name == "Target temperature"
@@ -270,8 +282,12 @@ async def test_start_also_pushes_a_different_saved_setpoint(
     _live_device(client)
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
-    temps = [call.get("steam_temp") for call in _calls(client) if "steam_temp" in call]
-    assert temps == [110]
+    temps = [
+        call.get("steam_temp_wire")
+        for call in _calls(client)
+        if "steam_temp_wire" in call
+    ]
+    assert temps == ["780"]
 
 
 async def test_start_leaves_a_matching_setpoint_alone(
@@ -420,15 +436,18 @@ async def test_changing_target_while_steaming_pushes_only_temperature(
         return _shadow(STEAM_ON, temp=box["temp"])
 
     def update_desired(_thing, **kwargs):
-        if kwargs.get("steam_temp") is not None:
-            box["temp"] = str((int(kwargs["steam_temp"]) - 32) * 10)
+        wire = kwargs.get("steam_temp_wire")
+        if wire is not None:
+            text = str(wire)
+            base = 16 if any(c in text.upper() for c in "ABCDEF") else 10
+            box["temp"] = str(int(text, base))
 
     client.get_shadow.side_effect = get_shadow
     client.update_desired.side_effect = update_desired
     await coordinator.async_set_target_temperature(110)
     await hass.async_block_till_done()
     calls = _calls(client)
-    assert [call.get("steam_temp") for call in calls] == [110]
+    assert [call.get("steam_temp_wire") for call in calls] == ["780"]
     assert all("steam_time" not in call for call in calls)
     assert coordinator.reported[R_STEAM_TEMP] == "780"
 

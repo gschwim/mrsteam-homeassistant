@@ -122,6 +122,39 @@ def encode_setpoint_raw(temp_f: int) -> int:
     return (temp_f - 32) * 10
 
 
+def format_app_steam_temp(temp_f: int, reported: Any = None) -> int | str:
+    """Wire value for ``appSteamTemp``.
+
+    Reported ``deviceSteamTemp`` is decimal ``(F - 32) * 10`` (``830`` = 115 F),
+    not hex. When that reported value is a string, send a decimal string of the
+    same width. When it is an int, or we have not seen it yet, send an int.
+    """
+    raw = encode_setpoint_raw(temp_f)
+    if isinstance(reported, str) and reported.strip():
+        return f"{raw:0{len(reported.strip())}d}"
+    return raw
+
+
+def temp_wire_attempts(temp_f: int, reported: Any = None) -> list[int | str]:
+    """Up to three encodings to try if the generator ignores the first.
+
+    Order: match the reported value's type, then 4-digit decimal, then 4-digit
+    hex of the same raw number (810 -> ``032A``).
+    """
+    raw = encode_setpoint_raw(temp_f)
+    forms: list[int | str] = [
+        format_app_steam_temp(temp_f, reported),
+        f"{raw:04d}",
+        f"{raw:04X}",
+        raw,
+    ]
+    unique: list[int | str] = []
+    for form in forms:
+        if form not in unique:
+            unique.append(form)
+    return unique[:3]
+
+
 @dataclass
 class MrSteamDevice:
     """A discovered generator."""
@@ -339,6 +372,8 @@ class MrSteamClient:
         program: dict[str, Any] | str | None = None,
         steam_time: int | None = None,
         steam_temp: int | None = None,
+        steam_temp_wire: int | str | None = None,
+        reported_temp: Any = None,
         timeout: float = 8.0,
     ) -> None:
         """Write desired steam state in a short burst (start/stop/program).
@@ -347,11 +382,11 @@ class MrSteamClient:
         from ``reported.devices.deviceProgramList``.
 
         ``steam_time`` is session length in minutes (``appSteamTime``, 4-digit
-        hex). ``steam_temp`` is a setpoint in whole degrees F (``appSteamTemp``,
-        ``(F - 32) * 10``). The generator accepts either only while it is
-        already steaming, and only when the value changes. A steam block that
-        omits ``appSteamStatus: true`` is treated as off, so time and
-        temperature writes always pass ``steam_status=True``.
+        hex). ``steam_temp`` is a setpoint in whole degrees F. ``appSteamTemp``
+        uses the same decimal raw scale as reported ``deviceSteamTemp``
+        (``(F - 32) * 10``). Pass ``steam_temp_wire`` to send an exact payload
+        value. A steam block that omits ``appSteamStatus: true`` is treated as
+        off, so time and temperature writes always pass ``steam_status=True``.
         """
         steam: dict[str, Any] = {}
         if steam_status is not None:
@@ -360,8 +395,12 @@ class MrSteamClient:
             steam[KEY_APP_PROGRAM] = program
         if steam_time is not None:
             steam[KEY_APP_STEAM_TIME] = format_app_steam_time(steam_time)
-        if steam_temp is not None:
-            steam[KEY_APP_STEAM_TEMP] = encode_setpoint_raw(steam_temp)
+        if steam_temp_wire is not None:
+            steam[KEY_APP_STEAM_TEMP] = steam_temp_wire
+        elif steam_temp is not None:
+            steam[KEY_APP_STEAM_TEMP] = format_app_steam_temp(
+                steam_temp, reported_temp
+            )
         # The device only acts on desired changes that carry this clientToken
         # (it marks the write as an app command rather than its own echo).
         payload = json.dumps(

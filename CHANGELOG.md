@@ -9,6 +9,24 @@ for anyone browsing the repository directly.
 
 ## [Unreleased]
 
+## [0.1.10-gs1] - 2026-12-08
+
+Fork release. Session time from v0.1.9-gs1 stuck (`41` → `0029`). Target
+temperature did not: `113 °F` left `deviceSteamTemp` at `830` (115 °F). That
+write was published immediately after the time confirm read, which connects
+as the wall unit and knocks it offline. The retry 45 seconds later was only
+an INFO line, so it did not show in Home Assistant's default log.
+
+### Fixed
+
+- A temperature write waits until 15 seconds after the last shadow read.
+- `appSteamTemp` is still `(°F − 32) × 10` (113 °F → 810), not Celsius and not
+  a different field. The first payload matches the reported value's type. If
+  the generator ignores it, attempt 2 sends 4-digit decimal (`0810`) and
+  attempt 3 sends 4-digit hex (`032A`). The exact wire value is a warning.
+- Scheduling the next attempt is a warning too, so a missing retry is visible
+  without raising the logger.
+
 ## [0.1.9-gs1] - 2026-12-08
 
 Fork release. v0.1.8-gs1 wrote a neighbor minute first (41 requested, 42
@@ -174,7 +192,8 @@ Not in the HACS default store.
 - Config flow with sign-in and device selection, plus a poll-interval option.
 - HACS and hassfest validation workflow.
 
-[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.9-gs1...HEAD
+[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.10-gs1...HEAD
+[0.1.10-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.10-gs1
 [0.1.9-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.9-gs1
 [0.1.8-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.8-gs1
 [0.1.7-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.7-gs1
