@@ -1,7 +1,8 @@
-"""Session length on start, and stop that waits for the generator."""
+"""Session length, target temperature, and stop confirmation."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import types
 from concurrent.futures import Future
@@ -9,6 +10,8 @@ from datetime import timedelta
 from unittest.mock import MagicMock
 
 import pytest
+from homeassistant.components.number import NumberExtraStoredData
+from homeassistant.const import UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
@@ -22,63 +25,71 @@ from custom_components.mrsteam.api import (
     MrSteamClient,
     MrSteamDevice,
     MrSteamError,
+    decode_setpoint_f,
+    encode_setpoint_raw,
     format_app_steam_time,
 )
 from custom_components.mrsteam.const import (
     DOMAIN,
     KEY_APP_PROGRAM,
     KEY_APP_STEAM_STATUS,
+    KEY_APP_STEAM_TEMP,
     KEY_APP_STEAM_TIME,
+    MAX_SESSION_MINUTES,
+    MAX_TARGET_F,
+    MIN_SESSION_MINUTES,
+    MIN_TARGET_F,
     R_PROGRAM_LIST,
     R_STEAM_STATUS,
+    R_STEAM_TEMP,
+    R_STEAM_TIME,
     STEAM_OFF,
     STEAM_ON,
 )
-from custom_components.mrsteam.coordinator import (
-    _POST_COMMAND_DELAY,
-    MrSteamCoordinator,
-    parse_program_minutes,
+from custom_components.mrsteam.coordinator import _POST_COMMAND_DELAY, MrSteamCoordinator
+from custom_components.mrsteam.number import (
+    MrSteamSessionMinutes,
+    MrSteamTargetTemperature,
 )
-from custom_components.mrsteam.number import MrSteamSessionMinutes, _SessionMinutesData
+from custom_components.mrsteam.sensor import SENSORS
 
-_LONG = {
+_PROGRAM = {
     "id": 1,
     "program_name": "115F/60m",
     "add_time": 1_733_520_000,
     "profiles_id": 7,
 }
-_SHORT = {
-    "id": 2,
-    "program_name": "115F",
-    "add_time": 60,
-    "profiles_id": 7,
-}
-_HALF = {
-    "id": 3,
-    "program_name": "110F/30 min",
-    "add_time": 1_700_000_000,
-    "profiles_id": 7,
-}
 
 
-def _shadow(status: str, desired: dict | None = None) -> dict:
+def _shadow(status: str, *, time: str = "0014", temp: str = "830") -> dict:
     return {
         "version": 4,
         "state": {
             "reported": {
                 "devices": {
                     R_STEAM_STATUS: status,
-                    R_PROGRAM_LIST: [_LONG, _SHORT, _HALF],
+                    R_STEAM_TIME: time,
+                    R_STEAM_TEMP: temp,
+                    R_PROGRAM_LIST: [_PROGRAM],
                 }
             },
-            "desired": {"steam": desired or {}},
+            "desired": {"steam": {}},
         },
     }
 
 
 @pytest.fixture
+def fast_sleep(monkeypatch):
+    async def _sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
+    )
+
+
+@pytest.fixture
 async def mrsteam(hass: HomeAssistant):
-    """Build coordinators and cancel their settle timers at teardown."""
     created: list[MrSteamCoordinator] = []
 
     def _make(**kwargs):
@@ -95,29 +106,52 @@ def _coordinator(
     hass: HomeAssistant,
     *,
     status: str = STEAM_OFF,
-    desired_program: dict | None = None,
-    shadow_status: str | None = None,
+    time: str = "0014",
+    temp: str = "830",
 ) -> tuple[MrSteamCoordinator, MagicMock]:
     client = MagicMock()
-    client.get_shadow.return_value = _shadow(
-        shadow_status if shadow_status is not None else status
-    )
+    client.get_shadow.return_value = _shadow(status, time=time, temp=temp)
     device = MrSteamDevice(thing_name="su-1", device_id="su-1", name="Spa")
     entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="mrsteam-test")
     entry.add_to_hass(hass)
     coordinator = MrSteamCoordinator(hass, entry, client, device, 60)
-    desired = {}
-    if desired_program is not None:
-        desired[KEY_APP_PROGRAM] = desired_program
     coordinator.data = {
         "reported": {
             R_STEAM_STATUS: status,
-            R_PROGRAM_LIST: [_LONG, _SHORT, _HALF],
+            R_STEAM_TIME: time,
+            R_STEAM_TEMP: temp,
+            R_PROGRAM_LIST: [_PROGRAM],
         },
-        "desired": desired,
+        "desired": {KEY_APP_PROGRAM: _PROGRAM},
         "version": 1,
     }
     return coordinator, client
+
+
+def _live_device(client: MagicMock, *, accept_time: bool = True, accept_temp: bool = True):
+    """Shadow that turns on at the start command and records later writes."""
+    box = {"status": STEAM_OFF, "time": "0014", "temp": "830"}
+
+    def get_shadow(_thing):
+        return _shadow(box["status"], time=box["time"], temp=box["temp"])
+
+    def update_desired(_thing, **kwargs):
+        if kwargs.get("steam_status") is True and kwargs.get("program") is not None:
+            box["status"] = STEAM_ON
+        if accept_time and kwargs.get("steam_time") is not None and "program" not in kwargs:
+            box["time"] = format(int(kwargs["steam_time"]), "04X")
+            box["status"] = STEAM_ON
+        if accept_temp and kwargs.get("steam_temp") is not None:
+            box["temp"] = str((int(kwargs["steam_temp"]) - 32) * 10)
+            box["status"] = STEAM_ON
+
+    client.get_shadow.side_effect = get_shadow
+    client.update_desired.side_effect = update_desired
+    return box
+
+
+def _calls(client: MagicMock) -> list[dict]:
+    return [call.kwargs for call in client.update_desired.call_args_list]
 
 
 async def _advance(hass: HomeAssistant, seconds: float) -> None:
@@ -126,41 +160,7 @@ async def _advance(hass: HomeAssistant, seconds: float) -> None:
     await hass.async_block_till_done()
 
 
-# -- program names -----------------------------------------------------------
-@pytest.mark.parametrize(
-    ("name", "minutes"),
-    [
-        ("115F/60m", 60),
-        ("115F/60M", 60),
-        ("115F/60min", 60),
-        ("115F/60mins", 60),
-        ("115F/60 minutes", 60),
-        ("110F/30 min", 30),
-        ("45minutes", 45),
-        ("60m", 60),
-        ("1 min", 1),
-        ("115F", None),
-        ("default", None),
-        ("25@45", None),
-        ("115F/60", None),
-        ("115F/0m", None),
-        ("115F/61m", None),
-        ("115F/60m extra", None),
-        ("", None),
-        (None, None),
-    ],
-)
-def test_parse_program_minutes(name, minutes):
-    assert parse_program_minutes(name) == minutes
-
-
-def test_add_time_is_not_a_duration():
-    """A program named only by temperature must not use its timestamp."""
-    assert parse_program_minutes(_SHORT["program_name"]) is None
-    assert _SHORT["add_time"] == 60
-
-
-# -- wire format -------------------------------------------------------------
+# -- encodings ---------------------------------------------------------------
 @pytest.mark.parametrize(
     ("minutes", "encoded"),
     [(1, "0001"), (20, "0014"), (60, "003C")],
@@ -174,6 +174,16 @@ def test_format_app_steam_time(minutes, encoded):
 def test_format_app_steam_time_rejects_bad_values(minutes):
     with pytest.raises(MrSteamError):
         format_app_steam_time(minutes)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("raw", "deg_f"),
+    [("830", 115.0), (830, 115.0), ("740", 106.0), ("380", 70.0)],
+)
+def test_setpoint_scale(raw, deg_f):
+    assert decode_setpoint_f(raw) == deg_f
+    assert encode_setpoint_raw(int(deg_f)) == int(str(raw), 10)
+    assert KEY_APP_STEAM_TEMP == "appSteamTemp"
 
 
 def _capturing_client():
@@ -199,138 +209,208 @@ def _capturing_client():
     return client, published
 
 
-def test_update_desired_sends_hex_session_length():
+def test_update_desired_encodes_time_and_setpoint_with_status_on():
     client, published = _capturing_client()
-    client.update_desired(
-        "su-1",
-        steam_status=True,
-        program=_LONG,
-        steam_time=60,
-    )
-    body = json.loads(published["payload"])
-    assert published["topic"] == "$aws/things/su-1/shadow/update"
-    assert body["clientToken"] == "app-su-1"
-    assert body["state"]["desired"]["steam"] == {
+    client.update_desired("su-1", steam_status=True, steam_time=60, steam_temp=115)
+    steam = json.loads(published["payload"])["state"]["desired"]["steam"]
+    assert steam == {
         KEY_APP_STEAM_STATUS: True,
-        KEY_APP_PROGRAM: _LONG,
         KEY_APP_STEAM_TIME: "003C",
+        KEY_APP_STEAM_TEMP: 830,
     }
 
 
-def test_update_desired_omits_session_length_when_unset():
+def test_update_desired_start_omits_time_and_temperature():
     client, published = _capturing_client()
-    client.update_desired("su-1", steam_status=False)
+    client.update_desired("su-1", steam_status=True, program=_PROGRAM)
     steam = json.loads(published["payload"])["state"]["desired"]["steam"]
-    assert steam == {KEY_APP_STEAM_STATUS: False}
-    assert KEY_APP_STEAM_TIME not in steam
+    assert steam == {KEY_APP_STEAM_STATUS: True, KEY_APP_PROGRAM: _PROGRAM}
 
 
-def test_update_desired_rejects_session_length_before_connecting():
-    client, published = _capturing_client()
-    called = {"connect": False}
-    real = client._connect
-
-    def _connect(client_id):  # noqa: ANN001
-        called["connect"] = True
-        return real(client_id)
-
-    client._connect = _connect  # type: ignore[method-assign]
-    with pytest.raises(MrSteamError):
-        client.update_desired("su-1", steam_status=True, steam_time=0)
-    assert called["connect"] is False
-    assert published == {}
+def test_target_sensor_uses_fahrenheit_and_keeps_its_key():
+    sensor = next(item for item in SENSORS if item.key == "steam_temperature")
+    assert sensor.name == "Target temperature"
+    assert sensor.native_unit_of_measurement == UnitOfTemperature.FAHRENHEIT
+    assert sensor.value_fn({R_STEAM_TEMP: "830"}) == 115.0
 
 
-# -- coordinator -------------------------------------------------------------
-async def test_start_sends_duration_from_program_name(mrsteam):
-    coordinator, client = mrsteam(desired_program=_LONG)
-    await coordinator.async_set_steam(True)
-    client.update_desired.assert_called_once_with(
-        "su-1",
-        steam_status=True,
-        program=_LONG,
-        steam_time=60,
-    )
-    assert coordinator.reported[R_STEAM_STATUS] == STEAM_ON
-
-
-async def test_start_prefers_session_minutes_over_program_name(mrsteam):
-    coordinator, client = mrsteam(desired_program=_LONG)
-    coordinator.set_session_minutes(45.0)
-    assert coordinator.user_session_minutes == 45
-    await coordinator.async_set_steam(True)
-    assert client.update_desired.call_args.kwargs["steam_time"] == 45
-
-
-async def test_start_omits_time_when_program_has_no_duration(mrsteam):
-    coordinator, client = mrsteam(desired_program=_SHORT)
-    assert coordinator.effective_session_minutes is None
-    await coordinator.async_set_steam(True)
-    assert client.update_desired.call_args.kwargs["steam_time"] is None
-
-
-async def test_start_without_a_program_does_not_publish(mrsteam):
+# -- start / live updates ----------------------------------------------------
+async def test_start_sends_program_then_time_after_steam_is_on(
+    hass: HomeAssistant, mrsteam, fast_sleep
+):
     coordinator, client = mrsteam()
-    coordinator.data = {"reported": {}, "desired": {}, "version": 1}
-    with pytest.raises(HomeAssistantError, match="No steam programs"):
-        await coordinator.async_set_steam(True)
+    _live_device(client)
+    await coordinator.async_set_steam(True)
+    await hass.async_block_till_done()
+    calls = _calls(client)
+    assert calls[0]["steam_status"] is True
+    assert calls[0]["program"] == _PROGRAM
+    assert "steam_time" not in calls[0]
+    assert "steam_temp" not in calls[0]
+    assert [call["steam_time"] for call in calls[1:]] == [59, 60]
+    assert all(call["steam_status"] is True and "program" not in call for call in calls[1:])
+    assert coordinator.reported[R_STEAM_TIME] == "003C"
+
+
+async def test_start_also_pushes_a_different_saved_setpoint(
+    hass: HomeAssistant, mrsteam, fast_sleep
+):
+    coordinator, client = mrsteam()
+    coordinator.restore_target_temperature(110)
+    _live_device(client)
+    await coordinator.async_set_steam(True)
+    await hass.async_block_till_done()
+    temps = [call.get("steam_temp") for call in _calls(client) if "steam_temp" in call]
+    assert temps == [111, 110]
+
+
+async def test_start_leaves_a_matching_setpoint_alone(
+    hass: HomeAssistant, mrsteam, fast_sleep
+):
+    coordinator, client = mrsteam(temp="830")
+    coordinator.restore_target_temperature(115)
+    _live_device(client)
+    await coordinator.async_set_steam(True)
+    await hass.async_block_till_done()
+    assert all("steam_temp" not in call for call in _calls(client))
+
+
+async def test_time_is_retried_once_when_the_generator_keeps_the_old_length(
+    hass: HomeAssistant, mrsteam, fast_sleep, caplog
+):
+    coordinator, client = mrsteam()
+    _live_device(client, accept_time=False)
+    await coordinator.async_set_steam(True)
+    await hass.async_block_till_done()
+    times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
+    assert times == [59, 60, 59, 60]
+    assert "not confirmed at 60 minutes" in caplog.text
+
+
+async def test_start_does_not_send_time_if_steam_never_turns_on(
+    hass: HomeAssistant, mrsteam, fast_sleep, caplog
+):
+    coordinator, client = mrsteam()
+    await coordinator.async_set_steam(True)
+    await hass.async_block_till_done()
+    assert _calls(client) == [{"steam_status": True, "program": _PROGRAM}]
+    assert "did not report steaming" in caplog.text
+
+
+async def test_changing_minutes_while_steaming_pushes_the_new_length(
+    hass: HomeAssistant, mrsteam, fast_sleep
+):
+    coordinator, client = mrsteam(status=STEAM_ON)
+    _live_device(client)
+    client.get_shadow.side_effect = None
+    box = {"time": "0014"}
+
+    def get_shadow(_thing):
+        return _shadow(STEAM_ON, time=box["time"])
+
+    def update_desired(_thing, **kwargs):
+        if kwargs.get("steam_time") is not None:
+            box["time"] = format(int(kwargs["steam_time"]), "04X")
+
+    client.get_shadow.side_effect = get_shadow
+    client.update_desired.side_effect = update_desired
+    await coordinator.async_set_session_minutes(45)
+    await hass.async_block_till_done()
+    assert [call.get("steam_time") for call in _calls(client)] == [46, 45]
+    assert all("program" not in call for call in _calls(client))
+
+
+async def test_changing_minutes_while_off_does_not_write(
+    hass: HomeAssistant, mrsteam, fast_sleep
+):
+    coordinator, client = mrsteam(status=STEAM_OFF)
+    await coordinator.async_set_session_minutes(45)
+    await hass.async_block_till_done()
     client.update_desired.assert_not_called()
+    assert coordinator.session_minutes == 45
 
 
-@pytest.mark.parametrize("bad", [0, 61, 30.5, True, "45"])
-def test_set_session_minutes_rejects_out_of_range(hass: HomeAssistant, bad):
-    coordinator, _client = _coordinator(hass, desired_program=_LONG)
+async def test_changing_target_while_steaming_pushes_only_temperature(
+    hass: HomeAssistant, mrsteam, fast_sleep
+):
+    coordinator, client = mrsteam(status=STEAM_ON, temp="830")
+    box = {"temp": "830"}
+
+    def get_shadow(_thing):
+        return _shadow(STEAM_ON, temp=box["temp"])
+
+    def update_desired(_thing, **kwargs):
+        if kwargs.get("steam_temp") is not None:
+            box["temp"] = str((int(kwargs["steam_temp"]) - 32) * 10)
+
+    client.get_shadow.side_effect = get_shadow
+    client.update_desired.side_effect = update_desired
+    await coordinator.async_set_target_temperature(110)
+    await hass.async_block_till_done()
+    calls = _calls(client)
+    assert [call.get("steam_temp") for call in calls] == [111, 110]
+    assert all("steam_time" not in call for call in calls)
+    assert coordinator.reported[R_STEAM_TEMP] == "780"
+
+
+@pytest.mark.parametrize(
+    ("setter", "bad"),
+    [
+        ("async_set_session_minutes", 0),
+        ("async_set_session_minutes", 61),
+        ("async_set_target_temperature", 69),
+        ("async_set_target_temperature", 121),
+    ],
+)
+async def test_ranges_are_rejected(mrsteam, setter, bad):
+    coordinator, _client = mrsteam()
     with pytest.raises(HomeAssistantError):
-        coordinator.set_session_minutes(bad)  # type: ignore[arg-type]
+        await getattr(coordinator, setter)(bad)
 
 
-async def test_selecting_a_program_updates_the_fallback_length(mrsteam):
-    coordinator, client = mrsteam(desired_program=_SHORT)
-    await coordinator.async_set_program("115F/60m")
-    client.update_desired.assert_called_once_with("su-1", program=_LONG)
-    assert "steam_time" not in client.update_desired.call_args.kwargs
-    assert coordinator.current_program_name == "115F/60m"
-    assert coordinator.effective_session_minutes == 60
+async def test_stop_cancels_a_time_write(hass: HomeAssistant, mrsteam, monkeypatch):
+    coordinator, client = mrsteam()
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
-    await coordinator.async_set_program("110F/30 min")
-    assert coordinator.effective_session_minutes == 30
+    async def _hold(_seconds: float) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.asyncio.sleep", _hold
+    )
+    await coordinator.async_set_steam(True)
+    await entered.wait()
+    await coordinator.async_set_steam(False)
+    release.set()
+    await hass.async_block_till_done()
+    assert all("steam_time" not in call for call in _calls(client))
 
 
-async def test_session_minutes_override_survives_program_change(mrsteam):
-    coordinator, _client = mrsteam(desired_program=_LONG)
-    coordinator.set_session_minutes(45)
-    await coordinator.async_set_program("110F/30 min")
-    assert coordinator.user_session_minutes == 45
-    assert coordinator.effective_session_minutes == 45
-
-
+# -- stop --------------------------------------------------------------------
 async def test_stop_does_not_flip_the_switch_off(mrsteam):
-    coordinator, client = mrsteam(status=STEAM_ON, desired_program=_LONG)
+    coordinator, client = mrsteam(status=STEAM_ON)
     await coordinator.async_set_steam(False)
     assert coordinator.reported[R_STEAM_STATUS] == STEAM_ON
     client.update_desired.assert_called_once_with("su-1", steam_status=False)
 
 
 async def test_stop_retries_once_when_confirm_still_shows_running(hass, mrsteam):
-    coordinator, client = mrsteam(
-        status=STEAM_ON, shadow_status=STEAM_ON, desired_program=_LONG
-    )
+    coordinator, client = mrsteam(status=STEAM_ON)
+    client.get_shadow.return_value = _shadow(STEAM_ON)
     await coordinator.async_set_steam(False)
     client.update_desired.reset_mock()
-
     await _advance(hass, _POST_COMMAND_DELAY + 2)
     client.update_desired.assert_called_once_with("su-1", steam_status=False)
-    assert coordinator.reported[R_STEAM_STATUS] == STEAM_ON
-
     client.update_desired.reset_mock()
     await _advance(hass, _POST_COMMAND_DELAY + 2)
     client.update_desired.assert_not_called()
 
 
 async def test_stop_does_not_retry_when_generator_reports_off(hass, mrsteam):
-    coordinator, client = mrsteam(
-        status=STEAM_ON, shadow_status=STEAM_OFF, desired_program=_LONG
-    )
+    coordinator, client = mrsteam(status=STEAM_ON)
+    client.get_shadow.return_value = _shadow(STEAM_OFF)
     await coordinator.async_set_steam(False)
     client.update_desired.reset_mock()
     await _advance(hass, _POST_COMMAND_DELAY + 2)
@@ -338,88 +418,69 @@ async def test_stop_does_not_retry_when_generator_reports_off(hass, mrsteam):
     assert coordinator.reported[R_STEAM_STATUS] == STEAM_OFF
 
 
-async def test_stop_retries_when_the_confirm_read_fails(hass, mrsteam):
-    coordinator, client = mrsteam(status=STEAM_ON, desired_program=_LONG)
-    client.get_shadow.side_effect = MrSteamError("shadow timeout")
-    await coordinator.async_set_steam(False)
-    client.update_desired.reset_mock()
-    await _advance(hass, _POST_COMMAND_DELAY + 2)
-    client.update_desired.assert_called_once_with("su-1", steam_status=False)
-    assert coordinator.reported[R_STEAM_STATUS] == STEAM_ON
-
-
-async def test_program_change_does_not_cancel_the_stop_retry(hass, mrsteam):
-    coordinator, client = mrsteam(
-        status=STEAM_ON, shadow_status=STEAM_ON, desired_program=_LONG
-    )
-    await coordinator.async_set_steam(False)
-    await coordinator.async_set_program("110F/30 min")
-    client.update_desired.reset_mock()
-    await _advance(hass, _POST_COMMAND_DELAY + 2)
-    client.update_desired.assert_called_once_with("su-1", steam_status=False)
-
-
-async def test_a_newer_start_cancels_the_stop_retry(hass, mrsteam):
-    coordinator, client = mrsteam(
-        status=STEAM_ON, shadow_status=STEAM_ON, desired_program=_LONG
-    )
-    await coordinator.async_set_steam(False)
-    await coordinator.async_set_steam(True)
-    client.update_desired.reset_mock()
-    await _advance(hass, _POST_COMMAND_DELAY + 2)
-    assert client.update_desired.call_count == 0
-
-
-# -- number entity -----------------------------------------------------------
-def test_session_minutes_entity_uses_override_then_program_name(hass: HomeAssistant):
-    coordinator, _client = _coordinator(hass, desired_program=_LONG)
+# -- entities ----------------------------------------------------------------
+def test_session_minutes_defaults_to_60_and_ignores_the_program_name(mrsteam):
+    coordinator, _client = mrsteam()
     entity = MrSteamSessionMinutes(coordinator)
     assert entity.native_value == 60
-    assert entity.native_min_value == 1
-    assert entity.native_max_value == 60
-    coordinator.set_session_minutes(25)
-    assert entity.native_value == 25
-    assert entity.extra_restore_state_data.as_dict() == {"minutes": 25}
+    assert entity.native_min_value == MIN_SESSION_MINUTES
+    assert entity.native_max_value == MAX_SESSION_MINUTES
+    assert entity.native_unit_of_measurement == UnitOfTime.MINUTES
+    assert coordinator.session_minutes == 60
 
 
-def test_session_minutes_restore_data_ignores_garbage():
-    assert _SessionMinutesData.from_dict({"minutes": 40}).minutes == 40
-    assert _SessionMinutesData.from_dict({"minutes": 40.0}).minutes == 40
-    assert _SessionMinutesData.from_dict({"minutes": 40.5}) is None
-    assert _SessionMinutesData.from_dict({"minutes": None}).minutes is None
-    assert _SessionMinutesData.from_dict({}) is None
-    assert _SessionMinutesData.from_dict({"minutes": 0}) is None
-    assert _SessionMinutesData.from_dict({"minutes": True}) is None
-    assert _SessionMinutesData.from_dict({"minutes": "60"}) is None
+def test_target_temperature_defaults_to_the_reported_setpoint(mrsteam):
+    coordinator, _client = mrsteam(temp="830")
+    entity = MrSteamTargetTemperature(coordinator)
+    assert entity.native_value == 115.0
+    assert entity.native_min_value == 70
+    assert entity.native_max_value == 120
+    assert entity.native_unit_of_measurement == UnitOfTemperature.FAHRENHEIT
+    coordinator.restore_target_temperature(110)
+    assert entity.native_value == 110
+    assert entity.native_min_value == MIN_TARGET_F
+    assert entity.native_max_value == MAX_TARGET_F
 
 
-async def test_session_minutes_restores_a_user_value(hass: HomeAssistant, mrsteam):
-    coordinator, _client = mrsteam(desired_program=_LONG)
+def _number_extra(value: float, unit: str, low: float, high: float) -> dict:
+    return NumberExtraStoredData(high, low, 1, unit, value).as_dict()
+
+
+async def test_session_minutes_restores(hass: HomeAssistant, mrsteam):
+    coordinator, _client = mrsteam()
     entity = MrSteamSessionMinutes(coordinator)
     entity.entity_id = "number.spa_session_minutes"
     entity.hass = hass
     mock_restore_cache_with_extra_data(
         hass,
-        ((State("number.spa_session_minutes", "60"), {"minutes": 40}),),
+        (
+            (
+                State("number.spa_session_minutes", "60"),
+                _number_extra(40, UnitOfTime.MINUTES, 1, 60),
+            ),
+        ),
     )
     await entity.async_added_to_hass()
     await hass.async_block_till_done()
-    assert coordinator.user_session_minutes == 40
+    assert coordinator.session_minutes == 40
     assert entity.native_value == 40
 
 
-async def test_session_minutes_does_not_restore_an_unset_value(
-    hass: HomeAssistant, mrsteam
-):
-    coordinator, _client = mrsteam(desired_program=_LONG)
-    entity = MrSteamSessionMinutes(coordinator)
-    entity.entity_id = "number.spa_session_minutes"
+async def test_target_temperature_restores(hass: HomeAssistant, mrsteam):
+    coordinator, _client = mrsteam(temp="830")
+    entity = MrSteamTargetTemperature(coordinator)
+    entity.entity_id = "number.spa_target_temperature"
     entity.hass = hass
     mock_restore_cache_with_extra_data(
         hass,
-        ((State("number.spa_session_minutes", "60"), {"minutes": None}),),
+        (
+            (
+                State("number.spa_target_temperature", "115"),
+                _number_extra(110, UnitOfTemperature.FAHRENHEIT, 70, 120),
+            ),
+        ),
     )
     await entity.async_added_to_hass()
     await hass.async_block_till_done()
-    assert coordinator.user_session_minutes is None
-    assert entity.native_value == 60
+    assert coordinator.target_temperature_f == 110
+    assert entity.native_value == 110

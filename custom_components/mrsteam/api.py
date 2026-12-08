@@ -34,10 +34,13 @@ from .const import (
     IOT_ENDPOINT,
     KEY_APP_PROGRAM,
     KEY_APP_STEAM_STATUS,
+    KEY_APP_STEAM_TEMP,
     KEY_APP_STEAM_TIME,
     LOGIN_PROVIDER,
     MAX_SESSION_MINUTES,
+    MAX_TARGET_F,
     MIN_SESSION_MINUTES,
+    MIN_TARGET_F,
     REGION,
     REST_BASE,
     USER_POOL_ID,
@@ -84,6 +87,39 @@ def format_app_steam_time(minutes: int) -> str:
             f"{MIN_SESSION_MINUTES}-{MAX_SESSION_MINUTES} minutes"
         )
     return f"{minutes:04X}"
+
+
+def decode_hex_minutes(value: Any) -> int | None:
+    """Reported ``deviceSteamTime`` / ``deviceSteamRemainTime``: ``0014`` -> 20."""
+    if value in (None, ""):
+        return None
+    try:
+        return int(str(value), 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def decode_setpoint_f(value: Any) -> float | None:
+    """Reported ``deviceSteamTemp``: decimal ``(F - 32) * 10``. ``830`` -> 115 F."""
+    if value in (None, ""):
+        return None
+    try:
+        return round(int(str(value), 10) / 10 + 32, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def encode_setpoint_raw(temp_f: int) -> int:
+    """Inverse of ``decode_setpoint_f``. 115 -> 830."""
+    if isinstance(temp_f, bool) or not isinstance(temp_f, int):
+        raise MrSteamError(
+            f"Target temperature must be whole degrees F, got {temp_f!r}"
+        )
+    if not MIN_TARGET_F <= temp_f <= MAX_TARGET_F:
+        raise MrSteamError(
+            f"Target temperature must be {MIN_TARGET_F}-{MAX_TARGET_F} F"
+        )
+    return (temp_f - 32) * 10
 
 
 @dataclass
@@ -302,18 +338,20 @@ class MrSteamClient:
         steam_status: bool | None = None,
         program: dict[str, Any] | str | None = None,
         steam_time: int | None = None,
+        steam_temp: int | None = None,
         timeout: float = 8.0,
     ) -> None:
         """Write desired steam state in a short burst (start/stop/program).
 
         ``program`` may be the string ``"default"`` or a full program object
-        from ``reported.devices.deviceProgramList``; both are accepted when the
-        command is published from an app-*-dev client (see class docstring).
+        from ``reported.devices.deviceProgramList``.
 
-        ``steam_time`` is the session length in minutes, written as
-        ``appSteamTime``. Omit it to leave the generator's previous length
-        unchanged. The program object does not carry a duration (``add_time``
-        is a timestamp), so a start that needs a specific length must pass this.
+        ``steam_time`` is session length in minutes (``appSteamTime``, 4-digit
+        hex). ``steam_temp`` is a setpoint in whole degrees F (``appSteamTemp``,
+        ``(F - 32) * 10``). The generator accepts either only while it is
+        already steaming, and only when the value changes. A steam block that
+        omits ``appSteamStatus: true`` is treated as off, so time and
+        temperature writes always pass ``steam_status=True``.
         """
         steam: dict[str, Any] = {}
         if steam_status is not None:
@@ -322,6 +360,8 @@ class MrSteamClient:
             steam[KEY_APP_PROGRAM] = program
         if steam_time is not None:
             steam[KEY_APP_STEAM_TIME] = format_app_steam_time(steam_time)
+        if steam_temp is not None:
+            steam[KEY_APP_STEAM_TEMP] = encode_setpoint_raw(steam_temp)
         # The device only acts on desired changes that carry this clientToken
         # (it marks the write as an app command rather than its own echo).
         payload = json.dumps(

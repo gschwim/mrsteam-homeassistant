@@ -47,10 +47,12 @@
   },
   "entity": {
     "sensor": {
-      "remaining_time": { "name": "Remaining time" }
+      "remaining_time": { "name": "Remaining time" },
+      "target_temperature": { "name": "Target temperature" }
     },
     "number": {
-      "session_minutes": { "name": "Session minutes" }
+      "session_minutes": { "name": "Session minutes" },
+      "target_temperature": { "name": "Target temperature" }
     }
   }
 }

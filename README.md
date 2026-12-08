@@ -18,18 +18,18 @@ supported by MrSteam / Feel Good Inc._
 
 - **Switch**—start / stop steam
 - **Select**—choose a program (`default`, plus programs you've created in the app)
-- **Number**—session minutes for the next start (1–60). If you never set it, a
-  duration at the end of the selected program name (`115F/60m`) is used
-- **Sensors**—remaining time, session length, steam temperature, room
+- **Number**—session minutes (1–60, default 60) and target temperature
+  (70–120 °F). Both are restored after a restart
+- **Sensors**—remaining time, session length, target temperature, room
   temperature, aroma level
 - **Binary sensors**—steaming (running), water
 
 ## Installation (HACS)
 
-Release **v0.1.6-gs1** of this fork
+Release **v0.1.7-gs1** of this fork
 ([gschwim/mrsteam-homeassistant](https://github.com/gschwim/mrsteam-homeassistant))
-sends the session length on start and confirms a stop against the generator. It
-is not the copy in the HACS default store.
+sets session length and target temperature after the generator is actually
+steaming, and confirms a stop. It is not the copy in the HACS default store.
 
 1. If MrSteam iSteamX from the default store is already installed, remove that
    repository in HACS first. Both use the `mrsteam` domain, so only one can
@@ -37,7 +37,7 @@ is not the copy in the HACS default store.
 2. In **HACS → Integrations**, open the menu and choose **Custom repositories**.
    Add `https://github.com/gschwim/mrsteam-homeassistant` with category
    **Integration**.
-3. Install **MrSteam iSteamX** and select release **v0.1.6-gs1**.
+3. Install **MrSteam iSteamX** and select release **v0.1.7-gs1**.
 4. Restart Home Assistant.
 5. If this is a new install, go to **Settings → Devices & Services → Add
    Integration → MrSteam iSteamX** and enter your MrSteam app **email** and
@@ -76,31 +76,35 @@ Practical implications:
 
 - Increase **Poll interval** (integration Options) to reduce the read churn.
   Default is 60 s; minimum 20 s.
-- Status in HA can be up to one poll interval stale. A start updates the switch
-  immediately, then a confirming read runs about 15 seconds later (sooner would
-  bump the wall unit off the cloud while it is applying the command). A stop
-  leaves the switch on until the generator reports off. If that read still
-  shows it running, stop is sent once more.
+- Status in HA can be up to one poll interval stale. A start turns the switch
+  on immediately. Session length and target temperature are written in the
+  background after the generator reports steaming (about every 2 seconds, up
+  to 30 seconds). A stop leaves the switch on until the generator reports off.
+  If that read, about 15 seconds later, still shows it running, stop is sent
+  once more.
 
-## Session length
+## Session length and target temperature
 
-The generator does not take a duration from the program. `add_time` on a
-program object is a timestamp, so a start that only writes `appSteamStatus`
-and `appProgram` repeats the previous session length.
+The generator ignores `appSteamTime` and `appSteamTemp` on the start command,
+and it only acts on a shadow value that **changes**. A steam block without
+`appSteamStatus: true` is treated as off. After steam is actually on, the
+integration writes a neighbor value, waits about 1.5 seconds, then writes the
+real value, and checks the reported shadow. It tries that once more if the
+report does not match.
 
-When a length is known, a start also writes `appSteamTime` as 4-digit
-hexadecimal minutes, the same encoding as reported `deviceSteamTime`
-(`20` is `0014`, `60` is `003C`). The length is chosen as follows:
+- **Session minutes** defaults to 60 (the generator's own untouched fallback is
+  20) and is restored across restarts. It is not read from the program name.
+  `appSteamTime` is 4-digit hex minutes (`60` → `003C`). Changing it while
+  steam is running restarts the timer at that full length.
+- **Target temperature** is degrees Fahrenheit, 70–120. Until you set it, the
+  number shows the program setpoint from `deviceSteamTemp`, which is
+  `(°F − 32) × 10` (`830` = 115 °F). A value you set is restored across
+  restarts and sent as `appSteamTemp` once steam is on, if the generator is
+  not already at that temperature. Changing it during a session updates the
+  running setpoint. The same scale is what the **Target temperature** sensor
+  shows.
 
-1. **Session minutes**, once you have set that number. The value is remembered
-   across restarts and is used even if the program name names a different length.
-2. Otherwise a duration at the end of the selected program name, such as
-   `115F/60m`, `30 min`, or `45 minutes`.
-3. Otherwise `appSteamTime` is left out and the generator keeps its previous length.
-
-The number is the length of the *next* start. It does not change a session that
-is already running. The **Session length** sensor still shows the length the
-generator last reported.
+The **Session length** sensor still shows the length the generator last reported.
 
 ## Why this integration exists
 
@@ -125,10 +129,9 @@ if something misbehaves, ideally with logs and your model number.
 
 ## Notes / known rough edges
 
-- Temperature encodings (`deviceSteamTemp`, `deviceRoomTemp`) are decoded as
-  tenths of a degree and reported in the account's unit (°C/°F). Treat them as
-  best-effort until validated against your unit—please open an issue with real
-  readings if they look off.
+- `deviceSteamTemp` is the steam setpoint, `(°F − 32) × 10` (`830` = 115 °F),
+  not a measured steam-head temperature. `deviceRoomTemp` is still the room
+  air temperature (hex, `(°F − 32) × 10`). Shower temperatures are best-effort.
 - `model_number` is a config field because the app sources it from your account;
   if discovery returns no devices, try your actual model string.
 

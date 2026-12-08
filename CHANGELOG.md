@@ -9,6 +9,35 @@ for anyone browsing the repository directly.
 
 ## [Unreleased]
 
+## [0.1.7-gs1] - 2026-12-08
+
+Fork release. Replaces the session-time behavior in 0.1.6-gs1: the generator
+ignores `appSteamTime` when it is sent with the start command.
+
+### Fixed
+
+- Session length is applied only after `deviceSteamStatus` is `0001`. The
+  integration polls every 2 seconds for up to 30 seconds, writes a neighboring
+  `appSteamTime`, waits 1.5 seconds, then writes the real length (4-digit hex
+  minutes), and retries that pair once if `deviceSteamTime` does not match.
+  The start service returns as soon as `appSteamStatus` and `appProgram` are
+  published. `appSteamStatus: true` is included on every time write.
+- Turning steam off still waits for the generator to report off, and sends
+  stop once more if the confirming read shows it running.
+
+### Added
+
+- **Session minutes** number, default 60, range 1–60, restored across restarts.
+  It is no longer parsed from the program name. Changing it while steam is
+  running pushes the new length (and restarts the timer at that full value).
+- **Target temperature** number, 70–120 °F, step 1. It shows the program
+  setpoint (`deviceSteamTemp`, `(°F − 32) × 10`, so `830` = 115 °F) until you
+  set it, then restores that choice. A saved value that differs from the
+  generator is written as `appSteamTemp` after steam is on, using the same
+  nudge-then-set sequence. Changing it during a session updates the setpoint.
+- The old steam-head temperature sensor now reports that setpoint in °F under
+  the name **Target temperature**. Its unique id is unchanged.
+
 ## [0.1.6-gs1] - 2026-12-07
 
 Fork release published from
@@ -108,7 +137,8 @@ Not in the HACS default store.
 - Config flow with sign-in and device selection, plus a poll-interval option.
 - HACS and hassfest validation workflow.
 
-[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.6-gs1...HEAD
+[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.7-gs1...HEAD
+[0.1.7-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.7-gs1
 [0.1.6-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.6-gs1
 [0.1.5]: https://github.com/pedantique/mrsteam-homeassistant/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/pedantique/mrsteam-homeassistant/compare/v0.1.3...v0.1.4

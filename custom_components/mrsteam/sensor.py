@@ -18,6 +18,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import MrSteamConfigEntry
+from .api import decode_setpoint_f
 from .const import (
     R_AROMA,
     R_ROOM_TEMP,
@@ -44,9 +45,10 @@ def _hex_min(val: Any) -> int | None:
 
 
 def _steam_c(val: Any) -> float | None:
-    """deviceSteamTemp: DECIMAL tenths of a degree C — the steam-HEAD/vapour
-    temperature (~78 C idle, ~98-100 C while steaming), not the room.
-    Confirmed live: it holds ~98 C regardless of the room's target.
+    """Best-effort decimal tenths of a degree C for shower temperatures.
+
+    Not used for deviceSteamTemp. That field is the steam setpoint on an
+    (F - 32) * 10 scale (``830`` = 115 F), decoded by ``decode_setpoint_f``.
     """
     if val in (None, ""):
         return None
@@ -115,14 +117,17 @@ SENSORS: tuple[MrSteamSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfTime.MINUTES,
         value_fn=lambda r: _hex_min(r.get(R_STEAM_TIME)),
     ),
-    # Decoders emit Celsius; HA converts to the user's display unit.
+    # Same unique_id key as the old steam-head sensor so an existing entity_id
+    # is kept. deviceSteamTemp is the program setpoint, not a measured head temp.
     MrSteamSensorDescription(
         key="steam_temperature",
-        name="Steam head temperature",
+        translation_key="target_temperature",
+        name="Target temperature",
         device_class=SensorDeviceClass.TEMPERATURE,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda r: _steam_c(r.get(R_STEAM_TEMP)),
+        suggested_display_precision=0,
+        value_fn=lambda r: decode_setpoint_f(r.get(R_STEAM_TEMP)),
     ),
     MrSteamSensorDescription(
         key="room_temperature",

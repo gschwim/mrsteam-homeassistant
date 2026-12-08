@@ -37,14 +37,19 @@ MIN_SCAN_INTERVAL = 20
 DESIRED_STEAM = "steam"
 KEY_APP_STEAM_STATUS = "appSteamStatus"  # bool: True=start, False=stop
 # 4-digit hex minutes, the same encoding as reported deviceSteamTime
-# (20 -> "0014", 60 -> "003C"). The program object has no duration.
+# (20 -> "0014", 60 -> "003C"). Accepted only once the generator is steaming,
+# and only when the value changes. The program object has no duration.
 KEY_APP_STEAM_TIME = "appSteamTime"
+# Integer (deg F - 32) * 10. 115 F -> 830, matching reported deviceSteamTemp.
+# Same change-while-steaming rule as appSteamTime. A steam block without
+# appSteamStatus true is treated as off.
+KEY_APP_STEAM_TEMP = "appSteamTemp"
 KEY_APP_PROGRAM = "appProgram"  # program name, e.g. "default", "25@45"
 
 R_STEAM_STATUS = "deviceSteamStatus"  # hex str; "0001"=on, "0000"=off
 R_STEAM_TIME = "deviceSteamTime"  # hex str minutes (session length)
 R_STEAM_REMAIN = "deviceSteamRemainTime"  # hex str minutes remaining
-R_STEAM_TEMP = "deviceSteamTemp"  # int, tenths of a degree
+R_STEAM_TEMP = "deviceSteamTemp"  # decimal (deg F - 32) * 10; "830" = 115 F
 R_ROOM_TEMP = "deviceRoomTemp"  # hex str, tenths of a degree
 R_STEAM_H20 = "deviceSteamH20"  # bool: water present
 R_AROMA = "deviceAromaStatus"  # int
@@ -70,9 +75,13 @@ SHOWER_OFF = "0000"
 STEAM_ON = "0001"
 STEAM_OFF = "0000"
 
-# Next-start session length (appSteamTime). Programs in use are named like
-# "115F/60m"; values outside this range are not sent.
+# Session length (appSteamTime). Default 60; the generator's own fallback is 20.
 MIN_SESSION_MINUTES = 1
 MAX_SESSION_MINUTES = 60
+DEFAULT_SESSION_MINUTES = 60
+
+# Target steam setpoint (appSteamTemp), degrees Fahrenheit.
+MIN_TARGET_F = 70
+MAX_TARGET_F = 120
 
 DEFAULT_PROGRAM = "default"
