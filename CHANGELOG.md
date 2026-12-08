@@ -9,6 +9,27 @@ for anyone browsing the repository directly.
 
 ## [Unreleased]
 
+## [0.1.8-gs1] - 2026-12-08
+
+Fork release. v0.1.7-gs1 wrote session time about 23–35 seconds after start;
+the generator ignored those writes. Writes at about 2 minutes and later were
+applied. Shadow reads connect as the wall unit and knock it off AWS IoT, so
+they are now rare.
+
+### Fixed
+
+- After start, scheduled polls return cached state for 90 seconds. One status
+  read runs at about 25 seconds. Session length is written at 90 seconds:
+  neighbor value, 2 second gap, real `appSteamTime`, 15 seconds with no reads,
+  one confirm read, and a second read 10 seconds later if needed. A miss waits
+  45 seconds and retries, up to 3 attempts.
+- The same quiet confirm is used for target temperature (`appSteamTemp` nudged
+  by 10 raw, which is 1 °F) and for changes made while steam is already running.
+  A change in the first 90 seconds waits for the start task and uses the latest
+  value. Temperature is still skipped when the generator already reports it.
+- Each write, read, and match/mismatch is logged at INFO with the clock time
+  and seconds since start.
+
 ## [0.1.7-gs1] - 2026-12-08
 
 Fork release. Replaces the session-time behavior in 0.1.6-gs1: the generator
@@ -137,7 +158,8 @@ Not in the HACS default store.
 - Config flow with sign-in and device selection, plus a poll-interval option.
 - HACS and hassfest validation workflow.
 
-[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.7-gs1...HEAD
+[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.8-gs1...HEAD
+[0.1.8-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.8-gs1
 [0.1.7-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.7-gs1
 [0.1.6-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.6-gs1
 [0.1.5]: https://github.com/pedantique/mrsteam-homeassistant/compare/v0.1.4...v0.1.5

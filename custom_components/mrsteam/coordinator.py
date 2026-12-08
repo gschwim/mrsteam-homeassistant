@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -21,6 +22,7 @@ from .api import (
     MrSteamError,
     decode_hex_minutes,
     decode_setpoint_f,
+    format_app_steam_time,
 )
 from .const import (
     DEFAULT_SESSION_MINUTES,
@@ -43,14 +45,20 @@ _LOGGER = logging.getLogger(__name__)
 # thingName, which briefly kicks the device offline and would interrupt it
 # processing the command. Give it an uninterrupted window, then confirm.
 _POST_COMMAND_DELAY = 15
-# The generator ignores appSteamTime / appSteamTemp until it is actually
-# steaming, and it only acts on a shadow value that changes. Poll until on,
-# then write a neighbor value and the real value.
-_STEAM_ON_POLL_S = 2
-_STEAM_ON_TIMEOUT_S = 30
-_NUDGE_GAP_S = 1.5
-_CONFIRM_POLL_S = 2
-_CONFIRM_TIMEOUT_S = 8
+# Hardware (v0.1.7-gs1): time writes at ~23s and ~35s were ignored; writes at
+# ~118s and ~6min stuck within 8-11s. A shadow read uses client_id=thingName
+# and knocks the wall unit off AWS IoT, so scheduled polls must stay quiet
+# while a command is settling. One status read at +25s, then no reads until
+# the writes at +90s.
+_START_SETTLE_S = 90
+_STATUS_CHECK_S = 25
+_QUIET_AFTER_WRITE_S = 15
+_NUDGE_GAP_S = 2
+_SECOND_LOOK_S = 10
+_RETRY_GAP_S = 45
+_MAX_ATTEMPTS = 3
+# appSteamTemp nudge is ±10 raw units, which is ±1 °F on the (F-32)*10 scale.
+_TEMP_NUDGE_RAW = 10
 
 
 def _whole_in_range(value: int | float, low: int, high: int, label: str) -> int:
@@ -100,7 +108,8 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._command_gen = 0
         self._apply_token = 0
         self._followup: asyncio.Task[None] | None = None
-        self._waiting_for_on = False
+        self._quiet_until = 0.0
+        self._started_at: float | None = None
 
     async def async_shutdown(self) -> None:
         """Cancel a pending confirm before the coordinator stops."""
@@ -108,7 +117,41 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._cancel_pending()
         await super().async_shutdown()
 
+    def _stamp(self) -> str:
+        """Wall-clock time plus seconds since the latest start command."""
+        clock = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        if self._started_at is None:
+            return clock
+        return f"{clock} t+{time.monotonic() - self._started_at:.1f}s"
+
+    def _within_start_settle(self) -> bool:
+        if self._started_at is None:
+            return False
+        return time.monotonic() - self._started_at < _START_SETTLE_S
+
+    def _mark_quiet(self, seconds: float) -> None:
+        """Keep scheduled polls from connecting as thingName during this window."""
+        until = time.monotonic() + seconds
+        if until > self._quiet_until:
+            self._quiet_until = until
+        _LOGGER.info(
+            "%s %s quiet %.0fs (coordinator polls return cache, no shadow read)",
+            self._stamp(),
+            self.device.name,
+            seconds,
+        )
+
     async def _async_update_data(self) -> dict[str, Any]:
+        if self.data is not None and time.monotonic() < self._quiet_until:
+            left = self._quiet_until - time.monotonic()
+            _LOGGER.info(
+                "%s %s coordinator poll skipped; quiet for %.0fs more",
+                self._stamp(),
+                self.device.name,
+                left,
+            )
+            return self.data
+        _LOGGER.info("%s %s coordinator poll reading shadow", self._stamp(), self.device.name)
         try:
             doc = await self.hass.async_add_executor_job(
                 self.client.get_shadow, self.device.thing_name
@@ -121,7 +164,19 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         state = doc.get("state", {})
         reported = (state.get("reported") or {}).get("devices") or {}
         desired = (state.get("desired") or {}).get("steam") or {}
+        self._log_shadow("coordinator poll", reported)
         return {"reported": reported, "desired": desired, "version": doc.get("version")}
+
+    def _log_shadow(self, why: str, reported: dict[str, Any]) -> None:
+        _LOGGER.info(
+            "%s %s read (%s) deviceSteamStatus=%s deviceSteamTime=%s deviceSteamTemp=%s",
+            self._stamp(),
+            self.device.name,
+            why,
+            reported.get(R_STEAM_STATUS),
+            reported.get(R_STEAM_TIME),
+            reported.get(R_STEAM_TEMP),
+        )
 
     @property
     def reported(self) -> dict[str, Any]:
@@ -210,14 +265,29 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.request_live_update(force_temp=True)
 
     def request_live_update(self, *, force_temp: bool = False) -> None:
-        """Push minutes and, when needed, the setpoint if steam is already on.
+        """Push minutes and/or setpoint, or fold the change into the start task.
 
-        A start that is still waiting for the generator keeps the new values
-        and applies them when steam reports on. Nothing is written while the
-        generator is off: a steam block is only accepted during a session, and
-        one without ``appSteamStatus: true`` is treated as off.
+        During the first 90s after start the background task has not written
+        yet; it reads the latest values when that window ends. Later changes
+        while steam is on use the same quiet write/confirm. Nothing is written
+        while the generator is off.
         """
+        if self._within_start_settle():
+            _LOGGER.info(
+                "%s %s change deferred until t+%ss (start settle)",
+                self._stamp(),
+                self.device.name,
+                _START_SETTLE_S,
+            )
+            if not self._followup_active():
+                self._spawn(self._after_start)
+            return
         if self._followup_active():
+            _LOGGER.info(
+                "%s %s change kept for the in-flight session update",
+                self._stamp(),
+                self.device.name,
+            )
             return
         if self.reported.get(R_STEAM_STATUS) != STEAM_ON:
             return
@@ -314,7 +384,6 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._schedule_stop_confirm(generation, retry=False)
 
     def _cancel_followup(self) -> None:
-        self._waiting_for_on = False
         self._apply_token += 1
         task = self._followup
         self._followup = None
@@ -347,60 +416,30 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.client.get_shadow, self.device.thing_name
             )
         except (MrSteamAuthError, MrSteamError) as err:
-            _LOGGER.debug("Shadow read failed for %s: %s", self.device.name, err)
+            _LOGGER.warning(
+                "%s %s shadow read failed: %s", self._stamp(), self.device.name, err
+            )
             return None
         state = doc.get("state", {}) if isinstance(doc, dict) else {}
         reported = (state.get("reported") or {}).get("devices") or {}
         desired = (state.get("desired") or {}).get("steam") or {}
+        self._log_shadow("explicit", reported)
         return {
             "reported": reported,
             "desired": desired,
             "version": doc.get("version") if isinstance(doc, dict) else None,
         }
 
-    async def _poll_until_on(self, token: int) -> bool:
-        """Real shadow reads. Optimistic ON is not treated as steaming."""
-        polls = int(_STEAM_ON_TIMEOUT_S / _STEAM_ON_POLL_S)
-        for _ in range(polls):
-            if not self._token_ok(token):
-                return False
-            await asyncio.sleep(_STEAM_ON_POLL_S)
-            if not self._token_ok(token):
-                return False
-            data = await self._read_shadow()
-            if data and data["reported"].get(R_STEAM_STATUS) == STEAM_ON:
-                self.async_set_updated_data(data)
-                return True
-        _LOGGER.warning(
-            "%s did not report steaming within %ss; session settings were not sent",
+    async def _send_time(self, minutes: int, *, nudge: bool) -> bool:
+        role = "nudge" if nudge else "value"
+        _LOGGER.info(
+            "%s %s write appSteamTime %s %s min (%s) appSteamStatus=true",
+            self._stamp(),
             self.device.name,
-            _STEAM_ON_TIMEOUT_S,
+            role,
+            minutes,
+            format_app_steam_time(minutes),
         )
-        data = await self._read_shadow()
-        if data and self._token_ok(token):
-            self.async_set_updated_data(data)
-        return False
-
-    async def _confirm(self, token: int, predicate: Callable[[dict[str, Any]], bool]) -> bool:
-        async def _matches() -> bool:
-            data = await self._read_shadow()
-            if data is None or not self._token_ok(token):
-                return False
-            self.async_set_updated_data(data)
-            return predicate(data["reported"])
-
-        if await _matches():
-            return True
-        polls = int(_CONFIRM_TIMEOUT_S / _CONFIRM_POLL_S)
-        for _ in range(polls):
-            if not self._token_ok(token):
-                return False
-            await asyncio.sleep(_CONFIRM_POLL_S)
-            if await _matches():
-                return True
-        return False
-
-    async def _send_time(self, minutes: int) -> bool:
         try:
             await self._send_command(
                 lambda m=minutes: self.client.update_desired(
@@ -409,12 +448,25 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except HomeAssistantError:
             _LOGGER.exception(
-                "Failed to send session length %s to %s", minutes, self.device.name
+                "%s %s write appSteamTime %s failed",
+                self._stamp(),
+                self.device.name,
+                minutes,
             )
             return False
         return True
 
-    async def _send_temp(self, temp_f: int) -> bool:
+    async def _send_temp(self, temp_f: int, *, nudge: bool) -> bool:
+        role = "nudge" if nudge else "value"
+        raw = (temp_f - 32) * 10
+        _LOGGER.info(
+            "%s %s write appSteamTemp %s %s F (raw %s) appSteamStatus=true",
+            self._stamp(),
+            self.device.name,
+            role,
+            temp_f,
+            raw,
+        )
         try:
             await self._send_command(
                 lambda t=temp_f: self.client.update_desired(
@@ -423,84 +475,168 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except HomeAssistantError:
             _LOGGER.exception(
-                "Failed to send target %s F to %s", temp_f, self.device.name
+                "%s %s write appSteamTemp %s F failed",
+                self._stamp(),
+                self.device.name,
+                temp_f,
             )
             return False
         return True
 
+    def _nudge_temp_f(self, temp_f: int) -> int:
+        """Neighbor setpoint ±10 raw (±1 °F), kept inside 70–120."""
+        if temp_f < MAX_TARGET_F:
+            return temp_f + (_TEMP_NUDGE_RAW // 10)
+        return temp_f - (_TEMP_NUDGE_RAW // 10)
+
+    async def _look_twice(
+        self,
+        token: int,
+        label: str,
+        want: str,
+        matches,
+    ) -> bool:
+        """One read after the quiet window, then one more 10s later if needed."""
+        for look, pause in ((1, 0), (2, _SECOND_LOOK_S)):
+            if pause:
+                self._mark_quiet(pause)
+                await asyncio.sleep(pause)
+            if not self._token_ok(token):
+                return False
+            data = await self._read_shadow()
+            if data is None:
+                _LOGGER.info(
+                    "%s %s result %s look %s read failed, want %s",
+                    self._stamp(),
+                    self.device.name,
+                    label,
+                    look,
+                    want,
+                )
+                if look == 2:
+                    return False
+                continue
+            self.async_set_updated_data(data)
+            ok = matches(data["reported"])
+            _LOGGER.info(
+                "%s %s result %s look %s want %s -> %s",
+                self._stamp(),
+                self.device.name,
+                label,
+                look,
+                want,
+                "match" if ok else "mismatch",
+            )
+            if ok:
+                return True
+        return False
+
     async def _apply_minutes(self, minutes: int, token: int) -> None:
-        """Nudge to a neighbor minute, then set the real length. One retry."""
-        for attempt in (1, 2):
+        """Nudge by one minute, then set the length. Up to 3 attempts."""
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
             if not self._token_ok(token):
                 return
+            minutes = self._session_minutes
             nudge = _neighbor(minutes, MIN_SESSION_MINUTES, MAX_SESSION_MINUTES)
-            _LOGGER.debug(
-                "Setting %s session to %s min via nudge %s",
-                self.device.name,
-                minutes,
-                nudge,
-            )
-            if not await self._send_time(nudge):
+            if not await self._send_time(nudge, nudge=True):
                 return
             await asyncio.sleep(_NUDGE_GAP_S)
-            if not self._token_ok(token) or not await self._send_time(minutes):
+            if not self._token_ok(token):
                 return
-            if await self._confirm(
-                token, lambda reported, m=minutes: decode_hex_minutes(
-                    reported.get(R_STEAM_TIME)
-                ) == m
+            minutes = self._session_minutes
+            if not await self._send_time(minutes, nudge=False):
+                return
+            self._mark_quiet(_QUIET_AFTER_WRITE_S)
+            await asyncio.sleep(_QUIET_AFTER_WRITE_S)
+            if not self._token_ok(token):
+                return
+
+            def _matches(reported: dict[str, Any], want: int = minutes) -> bool:
+                return decode_hex_minutes(reported.get(R_STEAM_TIME)) == want
+
+            if await self._look_twice(
+                token, "deviceSteamTime", f"{minutes} min", _matches
             ):
                 return
-            _LOGGER.warning(
-                "%s session length is not %s minutes after attempt %s",
+            if attempt == _MAX_ATTEMPTS:
+                _LOGGER.warning(
+                    "%s %s session length was not confirmed at %s minutes after %s attempts",
+                    self._stamp(),
+                    self.device.name,
+                    minutes,
+                    _MAX_ATTEMPTS,
+                )
+                return
+            _LOGGER.info(
+                "%s %s session length mismatch; attempt %s in %ss",
+                self._stamp(),
                 self.device.name,
-                minutes,
-                attempt,
+                attempt + 1,
+                _RETRY_GAP_S,
             )
-        _LOGGER.warning(
-            "%s session length was not confirmed at %s minutes",
-            self.device.name,
-            minutes,
-        )
+            self._mark_quiet(_RETRY_GAP_S)
+            await asyncio.sleep(_RETRY_GAP_S)
 
     async def _apply_temp(self, temp_f: int, token: int) -> None:
-        """Nudge the setpoint by 1 F, then set it. One retry."""
-        for attempt in (1, 2):
+        """Nudge the raw setpoint by 10, then set it. Up to 3 attempts."""
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
             if not self._token_ok(token):
                 return
-            nudge = _neighbor(temp_f, MIN_TARGET_F, MAX_TARGET_F)
-            _LOGGER.debug(
-                "Setting %s target to %s F (appSteamTemp %s) via nudge %s F",
-                self.device.name,
-                temp_f,
-                (temp_f - 32) * 10,
-                nudge,
-            )
-            if not await self._send_temp(nudge):
+            if self._target_f is None:
+                return
+            temp_f = self._target_f
+            if self._setpoint_matches(temp_f):
+                _LOGGER.info(
+                    "%s %s skip appSteamTemp; reported setpoint already %s F",
+                    self._stamp(),
+                    self.device.name,
+                    temp_f,
+                )
+                return
+            nudge = self._nudge_temp_f(temp_f)
+            if not await self._send_temp(nudge, nudge=True):
                 return
             await asyncio.sleep(_NUDGE_GAP_S)
-            if not self._token_ok(token) or not await self._send_temp(temp_f):
+            if not self._token_ok(token):
+                return
+            if self._target_f is None:
+                return
+            temp_f = self._target_f
+            if not await self._send_temp(temp_f, nudge=False):
+                return
+            self._mark_quiet(_QUIET_AFTER_WRITE_S)
+            await asyncio.sleep(_QUIET_AFTER_WRITE_S)
+            if not self._token_ok(token):
                 return
 
-            def _matches(reported: dict[str, Any], target: int = temp_f) -> bool:
+            def _matches(reported: dict[str, Any], want: int = temp_f) -> bool:
                 got = decode_setpoint_f(reported.get(R_STEAM_TEMP))
-                return got is not None and int(round(got)) == target
+                return got is not None and int(round(got)) == want
 
-            if await self._confirm(token, _matches):
+            if await self._look_twice(
+                token, "deviceSteamTemp", f"{temp_f} F", _matches
+            ):
                 return
-            raw = self.reported.get(R_STEAM_TEMP)
-            _LOGGER.warning(
-                "%s target is not %s F after attempt %s (deviceSteamTemp=%s)",
+            if attempt == _MAX_ATTEMPTS:
+                _LOGGER.warning(
+                    "%s %s target was not confirmed at %s F after %s attempts "
+                    "(deviceSteamTemp=%s)",
+                    self._stamp(),
+                    self.device.name,
+                    temp_f,
+                    _MAX_ATTEMPTS,
+                    self.reported.get(R_STEAM_TEMP),
+                )
+                return
+            _LOGGER.info(
+                "%s %s target mismatch; attempt %s in %ss",
+                self._stamp(),
                 self.device.name,
-                temp_f,
-                attempt,
-                raw,
+                attempt + 1,
+                _RETRY_GAP_S,
             )
-        _LOGGER.warning(
-            "%s target temperature was not confirmed at %s F",
-            self.device.name,
-            temp_f,
-        )
+            self._mark_quiet(_RETRY_GAP_S)
+            await asyncio.sleep(_RETRY_GAP_S)
 
     def _setpoint_matches(self, temp_f: int) -> bool:
         got = self.reported_setpoint_f
@@ -538,20 +674,57 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     async def _after_start(self, token: int) -> None:
-        self._waiting_for_on = True
-        try:
-            if not await self._poll_until_on(token):
-                return
-            if not self._token_ok(token):
-                return
-            self._waiting_for_on = False
-            # Time is ignored on the start write, so always send it once steam
-            # is on. A saved setpoint is included when it differs from the
-            # program value the generator is already reporting.
-            await self._push_settings(token, do_minutes=True, do_temp=False)
-        finally:
-            if self._apply_token == token:
-                self._waiting_for_on = False
+        """One status read at +25s, then session writes at +90s."""
+        started = self._started_at
+        if started is None:
+            return
+        delay = _STATUS_CHECK_S - (time.monotonic() - started)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if not self._token_ok(token):
+            return
+        data = await self._read_shadow()
+        if data is None:
+            _LOGGER.warning(
+                "%s %s status check at t+%ss failed; session writes still wait until t+%ss",
+                self._stamp(),
+                self.device.name,
+                _STATUS_CHECK_S,
+                _START_SETTLE_S,
+            )
+        else:
+            self.async_set_updated_data(data)
+            status = data["reported"].get(R_STEAM_STATUS)
+            if status == STEAM_ON:
+                _LOGGER.info(
+                    "%s %s status check deviceSteamStatus=%s",
+                    self._stamp(),
+                    self.device.name,
+                    status,
+                )
+            else:
+                _LOGGER.warning(
+                    "%s %s status check deviceSteamStatus=%s (not %s); "
+                    "session writes still wait until t+%ss",
+                    self._stamp(),
+                    self.device.name,
+                    status,
+                    STEAM_ON,
+                    _START_SETTLE_S,
+                )
+        remain = (started + _START_SETTLE_S) - time.monotonic()
+        if remain > 0:
+            _LOGGER.info(
+                "%s %s waiting %.0fs more before session writes (t+%ss)",
+                self._stamp(),
+                self.device.name,
+                remain,
+                _START_SETTLE_S,
+            )
+            await asyncio.sleep(remain)
+        if not self._token_ok(token):
+            return
+        await self._push_settings(token, do_minutes=True, do_temp=False)
 
     async def async_set_steam(self, on: bool) -> None:
         """Start or stop steam (command via a unique app-*-dev client)."""
@@ -564,6 +737,15 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._command_gen += 1
             self._cancel_pending()
             self._cancel_followup()
+            self._started_at = time.monotonic()
+            self._mark_quiet(_START_SETTLE_S)
+            _LOGGER.info(
+                "%s %s write appSteamStatus=true appProgram=%s (no appSteamTime yet; quiet %ss)",
+                self._stamp(),
+                self.device.name,
+                program.get("program_name"),
+                _START_SETTLE_S,
+            )
             await self._send_command(
                 lambda p=program: self.client.update_desired(
                     self.device.thing_name, steam_status=True, program=p
@@ -582,6 +764,13 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         generation = self._command_gen
         self._cancel_pending()
         self._cancel_followup()
+        # Let the stop confirm read. A quiet window left over from start would
+        # hide a generator that ignored the stop.
+        _LOGGER.info(
+            "%s %s write appSteamStatus=false", self._stamp(), self.device.name
+        )
+        self._quiet_until = time.monotonic()
+        self._started_at = None
         await self._send_command(
             lambda: self.client.update_desired(
                 self.device.thing_name, steam_status=False

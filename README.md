@@ -26,10 +26,10 @@ supported by MrSteam / Feel Good Inc._
 
 ## Installation (HACS)
 
-Release **v0.1.7-gs1** of this fork
+Release **v0.1.8-gs1** of this fork
 ([gschwim/mrsteam-homeassistant](https://github.com/gschwim/mrsteam-homeassistant))
-sets session length and target temperature after the generator is actually
-steaming, and confirms a stop. It is not the copy in the HACS default store.
+waits 90 seconds after start before writing session length, and confirms a
+stop. It is not the copy in the HACS default store.
 
 1. If MrSteam iSteamX from the default store is already installed, remove that
    repository in HACS first. Both use the `mrsteam` domain, so only one can
@@ -37,7 +37,7 @@ steaming, and confirms a stop. It is not the copy in the HACS default store.
 2. In **HACS → Integrations**, open the menu and choose **Custom repositories**.
    Add `https://github.com/gschwim/mrsteam-homeassistant` with category
    **Integration**.
-3. Install **MrSteam iSteamX** and select release **v0.1.7-gs1**.
+3. Install **MrSteam iSteamX** and select release **v0.1.8-gs1**.
 4. Restart Home Assistant.
 5. If this is a new install, go to **Settings → Devices & Services → Add
    Integration → MrSteam iSteamX** and enter your MrSteam app **email** and
@@ -76,21 +76,25 @@ Practical implications:
 
 - Increase **Poll interval** (integration Options) to reduce the read churn.
   Default is 60 s; minimum 20 s.
-- Status in HA can be up to one poll interval stale. A start turns the switch
-  on immediately. Session length and target temperature are written in the
-  background after the generator reports steaming (about every 2 seconds, up
-  to 30 seconds). A stop leaves the switch on until the generator reports off.
-  If that read, about 15 seconds later, still shows it running, stop is sent
-  once more.
+- Status in HA can be up to one poll interval stale. A shadow read connects as
+  the wall unit and briefly knocks it off the cloud, so polls are skipped for
+  90 seconds after a start and for 15 seconds after a session-length or
+  temperature write. A start turns the switch on immediately. One status read
+  follows at about 25 seconds. The length and setpoint are written at 90
+  seconds. A stop leaves the switch on until the generator reports off. If
+  that read, about 15 seconds later, still shows it running, stop is sent once
+  more.
 
 ## Session length and target temperature
 
-The generator ignores `appSteamTime` and `appSteamTemp` on the start command,
-and it only acts on a shadow value that **changes**. A steam block without
-`appSteamStatus: true` is treated as off. After steam is actually on, the
-integration writes a neighbor value, waits about 1.5 seconds, then writes the
-real value, and checks the reported shadow. It tries that once more if the
-report does not match.
+The generator ignores `appSteamTime` and `appSteamTemp` for about the first
+minute and a half after start. A steam block without `appSteamStatus: true` is
+treated as off. At 90 seconds the integration writes a neighbor value, waits 2
+seconds, then writes the real value. It leaves the wall unit alone for 15
+seconds, reads once, and if needed reads once more 10 seconds later. A miss
+waits 45 seconds and tries again, up to 3 times. Changing session minutes or
+target temperature in that first 90 seconds waits for the same write. Later
+changes are sent immediately with the same quiet confirm.
 
 - **Session minutes** defaults to 60 (the generator's own untouched fallback is
   20) and is restored across restarts. It is not read from the program name.

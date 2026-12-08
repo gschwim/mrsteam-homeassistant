@@ -80,12 +80,22 @@ def _shadow(status: str, *, time: str = "0014", temp: str = "830") -> dict:
 
 @pytest.fixture
 def fast_sleep(monkeypatch):
-    async def _sleep(_seconds: float) -> None:
-        return None
+    """Skip real waits and advance the coordinator clock by the same amount."""
+    clock = {"t": 1_000_000.0}
 
+    def _monotonic() -> float:
+        return clock["t"]
+
+    async def _sleep(seconds: float) -> None:
+        clock["t"] += seconds
+
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.time.monotonic", _monotonic
+    )
     monkeypatch.setattr(
         "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
     )
+    return clock
 
 
 @pytest.fixture
@@ -283,18 +293,89 @@ async def test_time_is_retried_once_when_the_generator_keeps_the_old_length(
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
     times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
-    assert times == [59, 60, 59, 60]
+    assert times == [59, 60, 59, 60, 59, 60]
     assert "not confirmed at 60 minutes" in caplog.text
 
 
-async def test_start_does_not_send_time_if_steam_never_turns_on(
+async def test_start_still_sends_time_when_the_status_check_is_off(
     hass: HomeAssistant, mrsteam, fast_sleep, caplog
 ):
     coordinator, client = mrsteam()
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
-    assert _calls(client) == [{"steam_status": True, "program": _PROGRAM}]
-    assert "did not report steaming" in caplog.text
+    times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
+    assert times[0:2] == [59, 60]
+    assert "not 0001" in caplog.text
+
+
+async def test_start_waits_until_90s_before_the_time_write(
+    hass: HomeAssistant, mrsteam, monkeypatch
+):
+    clock = {"t": 1_000_000.0}
+    slept: list[float] = []
+
+    def _monotonic() -> float:
+        return clock["t"]
+
+    async def _sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock["t"] += seconds
+
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.time.monotonic", _monotonic
+    )
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
+    )
+    coordinator, client = mrsteam()
+    _live_device(client)
+    await coordinator.async_set_steam(True)
+    await hass.async_block_till_done()
+    assert slept[0] == pytest.approx(25, abs=0.1)
+    assert slept[1] == pytest.approx(65, abs=0.1)
+    assert 2 in slept
+    assert 15 in slept
+
+
+async def test_change_during_the_first_90s_uses_the_latest_minutes(
+    hass: HomeAssistant, mrsteam, monkeypatch
+):
+    clock = {"t": 1_000_000.0}
+    hold = asyncio.Event()
+    sleeps = {"n": 0}
+
+    def _monotonic() -> float:
+        return clock["t"]
+
+    async def _sleep(seconds: float) -> None:
+        sleeps["n"] += 1
+        if sleeps["n"] == 1:
+            await hold.wait()
+        clock["t"] += seconds
+
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.time.monotonic", _monotonic
+    )
+    monkeypatch.setattr(
+        "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
+    )
+    coordinator, client = mrsteam()
+    _live_device(client)
+    await coordinator.async_set_steam(True)
+    await asyncio.sleep(0)
+    await coordinator.async_set_session_minutes(45)
+    assert all("steam_time" not in call for call in _calls(client))
+    hold.set()
+    await hass.async_block_till_done()
+    times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
+    assert times == [46, 45]
+
+
+async def test_coordinator_poll_does_not_read_during_quiet(mrsteam, fast_sleep):
+    coordinator, client = mrsteam()
+    coordinator._quiet_until = fast_sleep["t"] + 50
+    await coordinator._async_update_data()
+    client.get_shadow.assert_not_called()
 
 
 async def test_changing_minutes_while_steaming_pushes_the_new_length(
