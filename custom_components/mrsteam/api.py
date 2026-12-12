@@ -34,7 +34,13 @@ from .const import (
     IOT_ENDPOINT,
     KEY_APP_PROGRAM,
     KEY_APP_STEAM_STATUS,
+    KEY_APP_STEAM_TEMP,
+    KEY_APP_STEAM_TIME,
     LOGIN_PROVIDER,
+    MAX_SESSION_MINUTES,
+    MAX_TARGET_F,
+    MIN_SESSION_MINUTES,
+    MIN_TARGET_F,
     REGION,
     REST_BASE,
     USER_POOL_ID,
@@ -64,6 +70,89 @@ class MrSteamAuthError(Exception):
 
 class MrSteamError(Exception):
     """Generic MrSteam API error."""
+
+
+def format_app_steam_time(minutes: int) -> str:
+    """Encode a session length the way reported ``deviceSteamTime`` is encoded.
+
+    Whole minutes become 4-digit uppercase hex: 20 -> ``0014``, 60 -> ``003C``.
+    """
+    if isinstance(minutes, bool) or not isinstance(minutes, int):
+        raise MrSteamError(
+            f"Session length must be a whole number of minutes, got {minutes!r}"
+        )
+    if not MIN_SESSION_MINUTES <= minutes <= MAX_SESSION_MINUTES:
+        raise MrSteamError(
+            "Session length must be "
+            f"{MIN_SESSION_MINUTES}-{MAX_SESSION_MINUTES} minutes"
+        )
+    return f"{minutes:04X}"
+
+
+def decode_hex_minutes(value: Any) -> int | None:
+    """Reported ``deviceSteamTime`` / ``deviceSteamRemainTime``: ``0014`` -> 20."""
+    if value in (None, ""):
+        return None
+    try:
+        return int(str(value), 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def decode_setpoint_f(value: Any) -> float | None:
+    """Reported ``deviceSteamTemp``: decimal ``(F - 32) * 10``. ``830`` -> 115 F."""
+    if value in (None, ""):
+        return None
+    try:
+        return round(int(str(value), 10) / 10 + 32, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def encode_setpoint_raw(temp_f: int) -> int:
+    """Inverse of ``decode_setpoint_f``. 115 -> 830."""
+    if isinstance(temp_f, bool) or not isinstance(temp_f, int):
+        raise MrSteamError(
+            f"Target temperature must be whole degrees F, got {temp_f!r}"
+        )
+    if not MIN_TARGET_F <= temp_f <= MAX_TARGET_F:
+        raise MrSteamError(
+            f"Target temperature must be {MIN_TARGET_F}-{MAX_TARGET_F} F"
+        )
+    return (temp_f - 32) * 10
+
+
+def format_app_steam_temp(temp_f: int, reported: Any = None) -> int | str:
+    """Wire value for ``appSteamTemp``.
+
+    Reported ``deviceSteamTemp`` is decimal ``(F - 32) * 10`` (``830`` = 115 F),
+    not hex. When that reported value is a string, send a decimal string of the
+    same width. When it is an int, or we have not seen it yet, send an int.
+    """
+    raw = encode_setpoint_raw(temp_f)
+    if isinstance(reported, str) and reported.strip():
+        return f"{raw:0{len(reported.strip())}d}"
+    return raw
+
+
+def temp_wire_attempts(temp_f: int, reported: Any = None) -> list[int | str]:
+    """Up to three encodings to try if the generator ignores the first.
+
+    Order: match the reported value's type, then 4-digit decimal, then 4-digit
+    hex of the same raw number (810 -> ``032A``).
+    """
+    raw = encode_setpoint_raw(temp_f)
+    forms: list[int | str] = [
+        format_app_steam_temp(temp_f, reported),
+        f"{raw:04d}",
+        f"{raw:04X}",
+        raw,
+    ]
+    unique: list[int | str] = []
+    for form in forms:
+        if form not in unique:
+            unique.append(form)
+    return unique[:3]
 
 
 @dataclass
@@ -281,19 +370,38 @@ class MrSteamClient:
         *,
         steam_status: bool | None = None,
         program: dict[str, Any] | str | None = None,
+        steam_time: int | None = None,
+        steam_temp: int | None = None,
+        steam_temp_wire: int | str | None = None,
+        reported_temp: Any = None,
         timeout: float = 8.0,
     ) -> None:
         """Write desired steam state in a short burst (start/stop/program).
 
         ``program`` may be the string ``"default"`` or a full program object
-        from ``reported.devices.deviceProgramList``; both are accepted when the
-        command is published from an app-*-dev client (see class docstring).
+        from ``reported.devices.deviceProgramList``.
+
+        ``steam_time`` is session length in minutes (``appSteamTime``, 4-digit
+        hex). ``steam_temp`` is a setpoint in whole degrees F. ``appSteamTemp``
+        uses the same decimal raw scale as reported ``deviceSteamTemp``
+        (``(F - 32) * 10``). Pass ``steam_temp_wire`` to send an exact payload
+        value. A steam block without ``appSteamStatus: true`` is treated as
+        off, so a running-session change must also pass the program and
+        ``steam_status=True``. The start publish carries all of them together.
         """
         steam: dict[str, Any] = {}
         if steam_status is not None:
             steam[KEY_APP_STEAM_STATUS] = steam_status
         if program is not None:
             steam[KEY_APP_PROGRAM] = program
+        if steam_time is not None:
+            steam[KEY_APP_STEAM_TIME] = format_app_steam_time(steam_time)
+        if steam_temp_wire is not None:
+            steam[KEY_APP_STEAM_TEMP] = steam_temp_wire
+        elif steam_temp is not None:
+            steam[KEY_APP_STEAM_TEMP] = format_app_steam_temp(
+                steam_temp, reported_temp
+            )
         # The device only acts on desired changes that carry this clientToken
         # (it marks the write as an app command rather than its own echo).
         payload = json.dumps(
