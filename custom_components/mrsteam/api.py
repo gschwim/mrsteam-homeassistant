@@ -385,8 +385,9 @@ class MrSteamClient:
         hex). ``steam_temp`` is a setpoint in whole degrees F. ``appSteamTemp``
         uses the same decimal raw scale as reported ``deviceSteamTemp``
         (``(F - 32) * 10``). Pass ``steam_temp_wire`` to send an exact payload
-        value. A steam block that omits ``appSteamStatus: true`` is treated as
-        off, so time and temperature writes always pass ``steam_status=True``.
+        value. A steam block without ``appSteamStatus: true`` is treated as
+        off, so a running-session change must also pass the program and
+        ``steam_status=True``. The start publish carries all of them together.
         """
         steam: dict[str, Any] = {}
         if steam_status is not None:

@@ -9,6 +9,23 @@ for anyone browsing the repository directly.
 
 ## [Unreleased]
 
+## [0.1.12-gs1] - 2026-12-12
+
+Fork release. v0.1.11-gs1 shut the generator off about 90–106 seconds after
+every Home Assistant start. The deferred `appSteamTime` write omitted
+`appSteamStatus`, and a steam block without that field is treated as off.
+A start from the wall panel, with no Home Assistant write, kept running.
+
+### Fixed
+
+- The start publish carries `appSteamStatus: true`, the program, the session
+  length, and the target temperature together. The deferred write at 90
+  seconds is gone.
+- Changing session minutes or target temperature while steam is running sends
+  `appSteamStatus: true` and the selected program with the new value. It is
+  not sent when the generator is off. Turning steam off, or a read that shows
+  it off, still cancels any queued settings write.
+
 ## [0.1.11-gs1] - 2026-12-08
 
 Fork release. v0.1.10-gs1 turned the generator back on after it had been
@@ -217,7 +234,8 @@ Not in the HACS default store.
 - Config flow with sign-in and device selection, plus a poll-interval option.
 - HACS and hassfest validation workflow.
 
-[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.11-gs1...HEAD
+[Unreleased]: https://github.com/gschwim/mrsteam-homeassistant/compare/v0.1.12-gs1...HEAD
+[0.1.12-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.12-gs1
 [0.1.11-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.11-gs1
 [0.1.10-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.10-gs1
 [0.1.9-gs1]: https://github.com/gschwim/mrsteam-homeassistant/releases/tag/v0.1.9-gs1

@@ -149,7 +149,7 @@ def _live_device(client: MagicMock, *, accept_time: bool = True, accept_temp: bo
     def update_desired(_thing, **kwargs):
         if kwargs.get("steam_status") is True and kwargs.get("program") is not None:
             box["status"] = STEAM_ON
-        if accept_time and kwargs.get("steam_time") is not None and "program" not in kwargs:
+        if accept_time and kwargs.get("steam_time") is not None:
             box["time"] = format(int(kwargs["steam_time"]), "04X")
             box["status"] = STEAM_ON
         wire = kwargs.get("steam_temp_wire")
@@ -257,7 +257,7 @@ def test_target_sensor_uses_fahrenheit_and_keeps_its_key():
 
 
 # -- start / live updates ----------------------------------------------------
-async def test_start_sends_program_then_time_after_steam_is_on(
+async def test_start_sends_program_time_and_temperature_together(
     hass: HomeAssistant, mrsteam, fast_sleep
 ):
     coordinator, client = mrsteam()
@@ -265,15 +265,11 @@ async def test_start_sends_program_then_time_after_steam_is_on(
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
     calls = _calls(client)
+    assert len(calls) == 1
     assert calls[0]["steam_status"] is True
     assert calls[0]["program"] == _PROGRAM
-    assert "steam_time" not in calls[0]
-    assert "steam_temp" not in calls[0]
-    assert [call["steam_time"] for call in calls[1:]] == [60]
-    assert all(
-        "steam_status" not in call and "program" not in call for call in calls[1:]
-    )
-    assert coordinator.reported[R_STEAM_TIME] == "003C"
+    assert calls[0]["steam_time"] == 60
+    assert calls[0]["steam_temp_wire"] == "830"
 
 
 async def test_start_also_pushes_a_different_saved_setpoint(
@@ -284,12 +280,12 @@ async def test_start_also_pushes_a_different_saved_setpoint(
     _live_device(client)
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
-    temps = [
-        call.get("steam_temp_wire")
-        for call in _calls(client)
-        if "steam_temp_wire" in call
-    ]
-    assert temps == ["780"]
+    calls = _calls(client)
+    assert len(calls) == 1
+    assert calls[0]["steam_status"] is True
+    assert calls[0]["program"] == _PROGRAM
+    assert calls[0]["steam_time"] == 60
+    assert calls[0]["steam_temp_wire"] == "780"
 
 
 async def test_start_leaves_a_matching_setpoint_alone(
@@ -300,129 +296,70 @@ async def test_start_leaves_a_matching_setpoint_alone(
     _live_device(client)
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
-    assert all("steam_temp" not in call for call in _calls(client))
+    calls = _calls(client)
+    assert len(calls) == 1
+    assert calls[0]["steam_temp_wire"] == "830"
 
 
-async def test_time_is_retried_once_when_the_generator_keeps_the_old_length(
+async def test_time_is_retried_when_changed_while_running(
     hass: HomeAssistant, mrsteam, fast_sleep, caplog
 ):
-    coordinator, client = mrsteam()
+    coordinator, client = mrsteam(status=STEAM_ON)
     _live_device(client, accept_time=False)
-    await coordinator.async_set_steam(True)
+    await coordinator.async_set_session_minutes(60)
     await hass.async_block_till_done()
-    times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
-    assert times == [60, 60, 60]
+    calls = [call for call in _calls(client) if "steam_time" in call]
+    assert [call["steam_time"] for call in calls] == [60, 60, 60]
+    assert all(
+        call["steam_status"] is True and call["program"] == _PROGRAM for call in calls
+    )
     assert "not confirmed at 60 minutes" in caplog.text
 
 
-async def test_status_check_off_cancels_deferred_writes(
-    hass: HomeAssistant, mrsteam, fast_sleep, caplog
+async def test_start_does_not_queue_a_later_write(
+    hass: HomeAssistant, mrsteam, fast_sleep
 ):
     coordinator, client = mrsteam()
     await coordinator.async_set_steam(True)
     await hass.async_block_till_done()
-    assert all("steam_time" not in call for call in _calls(client))
-    assert all(call.get("steam_status") is not True or "program" in call for call in _calls(client))
-    assert "cancelling deferred writes" in caplog.text
+    assert len(_calls(client)) == 1
+    assert _calls(client)[0]["steam_time"] == 60
 
 
 async def test_stop_at_60s_sends_no_session_write_afterward(
     hass: HomeAssistant, mrsteam, monkeypatch
 ):
     clock = {"t": 1_000_000.0}
-    entered = asyncio.Event()
-    release = asyncio.Event()
 
     def _monotonic() -> float:
         return clock["t"]
 
-    async def _sleep(seconds: float) -> None:
-        start = coordinator._started_at
-        if start is not None and clock["t"] < start + 60 <= clock["t"] + seconds:
-            clock["t"] = start + 60
-            entered.set()
-            await release.wait()
-            return
-        clock["t"] += seconds
-
     monkeypatch.setattr(
         "custom_components.mrsteam.coordinator.time.monotonic", _monotonic
-    )
-    monkeypatch.setattr(
-        "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
     )
     coordinator, client = mrsteam()
     _live_device(client)
     await coordinator.async_set_steam(True)
-    await entered.wait()
+    clock["t"] = coordinator._started_at + 60
     await coordinator.async_set_steam(False)
-    release.set()
     await hass.async_block_till_done()
-    assert all("steam_time" not in call for call in _calls(client))
-    assert all("steam_temp_wire" not in call for call in _calls(client))
-    assert [call.get("steam_status") for call in _calls(client)] == [True, False]
+    calls = _calls(client)
+    assert calls[0]["steam_status"] is True
+    assert calls[0]["steam_time"] == 60
+    assert calls[1:] == [{"steam_status": False}]
 
 
-async def test_start_waits_until_90s_before_the_time_write(
-    hass: HomeAssistant, mrsteam, monkeypatch
+async def test_change_while_running_sends_status_and_program(
+    hass: HomeAssistant, mrsteam, fast_sleep
 ):
-    clock = {"t": 1_000_000.0}
-    slept: list[float] = []
-
-    def _monotonic() -> float:
-        return clock["t"]
-
-    async def _sleep(seconds: float) -> None:
-        slept.append(seconds)
-        clock["t"] += seconds
-
-    monkeypatch.setattr(
-        "custom_components.mrsteam.coordinator.time.monotonic", _monotonic
-    )
-    monkeypatch.setattr(
-        "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
-    )
-    coordinator, client = mrsteam()
+    coordinator, client = mrsteam(status=STEAM_ON)
     _live_device(client)
-    await coordinator.async_set_steam(True)
-    await hass.async_block_till_done()
-    assert slept[0] == pytest.approx(25, abs=0.1)
-    assert slept[1] == pytest.approx(65, abs=0.1)
-    assert 15 in slept
-
-
-async def test_change_during_the_first_90s_uses_the_latest_minutes(
-    hass: HomeAssistant, mrsteam, monkeypatch
-):
-    clock = {"t": 1_000_000.0}
-    hold = asyncio.Event()
-    sleeps = {"n": 0}
-
-    def _monotonic() -> float:
-        return clock["t"]
-
-    async def _sleep(seconds: float) -> None:
-        sleeps["n"] += 1
-        if sleeps["n"] == 1:
-            await hold.wait()
-        clock["t"] += seconds
-
-    monkeypatch.setattr(
-        "custom_components.mrsteam.coordinator.time.monotonic", _monotonic
-    )
-    monkeypatch.setattr(
-        "custom_components.mrsteam.coordinator.asyncio.sleep", _sleep
-    )
-    coordinator, client = mrsteam()
-    _live_device(client)
-    await coordinator.async_set_steam(True)
-    await asyncio.sleep(0)
     await coordinator.async_set_session_minutes(45)
-    assert all("steam_time" not in call for call in _calls(client))
-    hold.set()
     await hass.async_block_till_done()
-    times = [call.get("steam_time") for call in _calls(client) if "steam_time" in call]
-    assert times == [45]
+    calls = [call for call in _calls(client) if call.get("steam_time") == 45]
+    assert len(calls) == 1
+    assert calls[0]["steam_status"] is True
+    assert calls[0]["program"] == _PROGRAM
 
 
 async def test_coordinator_poll_does_not_read_during_quiet(mrsteam, fast_sleep):
@@ -451,8 +388,10 @@ async def test_changing_minutes_while_steaming_pushes_the_new_length(
     client.update_desired.side_effect = update_desired
     await coordinator.async_set_session_minutes(45)
     await hass.async_block_till_done()
-    assert [call.get("steam_time") for call in _calls(client)] == [45]
-    assert all("program" not in call for call in _calls(client))
+    calls = _calls(client)
+    assert [call.get("steam_time") for call in calls] == [45]
+    assert calls[0]["steam_status"] is True
+    assert calls[0]["program"] == _PROGRAM
 
 
 async def test_changing_minutes_while_off_does_not_write(
@@ -507,7 +446,8 @@ async def test_ranges_are_rejected(mrsteam, setter, bad):
 
 
 async def test_stop_cancels_a_time_write(hass: HomeAssistant, mrsteam, monkeypatch):
-    coordinator, client = mrsteam()
+    coordinator, client = mrsteam(status=STEAM_ON)
+    _live_device(client, accept_time=False)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -518,12 +458,16 @@ async def test_stop_cancels_a_time_write(hass: HomeAssistant, mrsteam, monkeypat
     monkeypatch.setattr(
         "custom_components.mrsteam.coordinator.asyncio.sleep", _hold
     )
-    await coordinator.async_set_steam(True)
+    await coordinator.async_set_session_minutes(45)
     await entered.wait()
     await coordinator.async_set_steam(False)
     release.set()
     await hass.async_block_till_done()
-    assert all("steam_time" not in call for call in _calls(client))
+    times = [call for call in _calls(client) if "steam_time" in call]
+    assert [call["steam_time"] for call in times] == [45]
+    assert times[0]["steam_status"] is True
+    assert times[0]["program"] == _PROGRAM
+    assert _calls(client)[-1]["steam_status"] is False
 
 
 # -- stop --------------------------------------------------------------------

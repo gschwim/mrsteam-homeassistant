@@ -48,13 +48,11 @@ _LOGGER = logging.getLogger(__name__)
 # thingName, which briefly kicks the device offline and would interrupt it
 # processing the command. Give it an uninterrupted window, then confirm.
 _POST_COMMAND_DELAY = 15
-# Hardware (v0.1.7-gs1): time writes at ~23s and ~35s were ignored; writes at
-# ~118s and ~6min stuck within 8-11s. A shadow read uses client_id=thingName
-# and knocks the wall unit off AWS IoT, so scheduled polls must stay quiet
-# while a command is settling. One status read at +25s, then no reads until
-# the writes at +90s.
-_START_SETTLE_S = 90
-_STATUS_CHECK_S = 25
+# A shadow read uses client_id=thingName and knocks the wall unit off AWS IoT.
+# A steam block without appSteamStatus is treated as off, so session length
+# and target temperature go out in the start publish. A later change while
+# steam is running repeats appSteamStatus true and the program; it is not
+# queued for after the start.
 _QUIET_AFTER_WRITE_S = 15
 _SECOND_LOOK_S = 10
 _RETRY_GAP_S = 45
@@ -117,11 +115,6 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._started_at is None:
             return clock
         return f"{clock} t+{time.monotonic() - self._started_at:.1f}s"
-
-    def _within_start_settle(self) -> bool:
-        if self._started_at is None:
-            return False
-        return time.monotonic() - self._started_at < _START_SETTLE_S
 
     def _mark_quiet(self, seconds: float) -> None:
         """Keep scheduled polls from connecting as thingName during this window."""
@@ -316,23 +309,13 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.request_live_update(force_temp=True)
 
     def request_live_update(self, *, force_temp: bool = False) -> None:
-        """Push minutes and/or setpoint, or fold the change into the start task.
+        """Push minutes and/or setpoint while steam is on.
 
-        During the first 90s after start the background task has not written
-        yet; it reads the latest values when that window ends. Later changes
-        while steam is on use the same quiet write/confirm. Nothing is written
-        while the generator is off.
+        A steam block without ``appSteamStatus: true`` is treated as off, so
+        these writes repeat the start flag and the selected program. They are
+        not sent when the generator is off, and a start does not queue them
+        for later.
         """
-        if self._within_start_settle():
-            _LOGGER.info(
-                "%s %s change deferred until t+%ss (start settle)",
-                self._stamp(),
-                self.device.name,
-                _START_SETTLE_S,
-            )
-            if not self._followup_active():
-                self._spawn(self._after_start)
-            return
         if self._followup_active():
             _LOGGER.info(
                 "%s %s change kept for the in-flight session update",
@@ -341,6 +324,12 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
         if self.reported.get(R_STEAM_STATUS) != STEAM_ON:
+            _LOGGER.warning(
+                "%s %s not sending session settings; steam is %s",
+                self._stamp(),
+                self.device.name,
+                self.reported.get(R_STEAM_STATUS),
+            )
             return
         self._spawn(
             lambda token: self._push_settings(
@@ -527,8 +516,17 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _send_time(self, minutes: int) -> bool:
         if self._abort_write_if_off(f"appSteamTime {minutes} min"):
             return False
+        program = self.selected_program
+        if not isinstance(program, dict):
+            _LOGGER.warning(
+                "%s %s abort appSteamTime %s min; no program to send with it",
+                self._stamp(),
+                self.device.name,
+                minutes,
+            )
+            return False
         _LOGGER.info(
-            "%s %s write appSteamTime %s min (%s) without appSteamStatus",
+            "%s %s write appSteamTime %s min (%s) with appSteamStatus=true and program",
             self._stamp(),
             self.device.name,
             minutes,
@@ -536,8 +534,11 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         try:
             await self._send_command(
-                lambda m=minutes: self.client.update_desired(
-                    self.device.thing_name, steam_time=m
+                lambda m=minutes, p=program: self.client.update_desired(
+                    self.device.thing_name,
+                    steam_status=True,
+                    program=p,
+                    steam_time=m,
                 )
             )
         except HomeAssistantError:
@@ -554,8 +555,17 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # WARNING so the exact payload shows in Home Assistant's default log.
         if self._abort_write_if_off(f"appSteamTemp {temp_f} F wire={wire!r}"):
             return False
+        program = self.selected_program
+        if not isinstance(program, dict):
+            _LOGGER.warning(
+                "%s %s abort appSteamTemp %s F; no program to send with it",
+                self._stamp(),
+                self.device.name,
+                temp_f,
+            )
+            return False
         _LOGGER.warning(
-            "%s %s write appSteamTemp %s F wire=%r without appSteamStatus",
+            "%s %s write appSteamTemp %s F wire=%r with appSteamStatus=true and program",
             self._stamp(),
             self.device.name,
             temp_f,
@@ -563,8 +573,10 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         try:
             await self._send_command(
-                lambda w=wire: self.client.update_desired(
+                lambda w=wire, p=program: self.client.update_desired(
                     self.device.thing_name,
+                    steam_status=True,
+                    program=p,
                     steam_temp_wire=w,
                 )
             )
@@ -783,52 +795,14 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "%s session settings kept changing; stopped reapplying", self.device.name
         )
 
-    async def _after_start(self, token: int) -> None:
-        """One status read at +25s, then session writes at +90s."""
-        started = self._started_at
-        if started is None:
-            return
-        delay = _STATUS_CHECK_S - (time.monotonic() - started)
-        if delay > 0:
-            await asyncio.sleep(delay)
-        if not self._token_ok(token):
-            return
-        data = await self._read_shadow()
-        if not self._token_ok(token):
-            # A reported-off reading already cancelled the deferred writes.
-            return
-        if data is None:
-            _LOGGER.warning(
-                "%s %s status check at t+%ss failed; session writes still wait until t+%ss",
-                self._stamp(),
-                self.device.name,
-                _STATUS_CHECK_S,
-                _START_SETTLE_S,
-            )
-        else:
-            self.async_set_updated_data(data)
-            status = data["reported"].get(R_STEAM_STATUS)
-            _LOGGER.info(
-                "%s %s status check deviceSteamStatus=%s",
-                self._stamp(),
-                self.device.name,
-                status,
-            )
-            if status != STEAM_ON:
-                return
-        remain = (started + _START_SETTLE_S) - time.monotonic()
-        if remain > 0:
-            _LOGGER.info(
-                "%s %s waiting %.0fs more before session writes (t+%ss)",
-                self._stamp(),
-                self.device.name,
-                remain,
-                _START_SETTLE_S,
-            )
-            await asyncio.sleep(remain)
-        if not self._token_ok(token):
-            return
-        await self._push_settings(token, do_minutes=True, do_temp=False)
+    def _start_temp_wire(self) -> int | str | None:
+        """Setpoint to include in the start publish, if one is known."""
+        temp = self._target_f
+        if temp is None and self.reported_setpoint_f is not None:
+            temp = int(round(self.reported_setpoint_f))
+        if temp is None or not MIN_TARGET_F <= temp <= MAX_TARGET_F:
+            return None
+        return temp_wire_attempts(temp, self.reported.get(R_STEAM_TEMP))[0]
 
     async def async_set_steam(self, on: bool) -> None:
         """Start or stop steam (command via a unique app-*-dev client)."""
@@ -842,26 +816,33 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cancel_pending()
             self._cancel_followup()
             self._started_at = time.monotonic()
-            self._mark_quiet(_START_SETTLE_S)
+            # Don't poll in the same breath as the command. There is no
+            # deferred settings write; time and temperature are in this publish.
+            self._mark_quiet(_POST_COMMAND_DELAY)
+            minutes = self._session_minutes
+            temp_wire = self._start_temp_wire()
             _LOGGER.info(
-                "%s %s write appSteamStatus=true appProgram=%s (no appSteamTime yet; quiet %ss)",
+                "%s %s write start appSteamStatus=true program=%s "
+                "appSteamTime=%s min appSteamTemp=%r",
                 self._stamp(),
                 self.device.name,
                 program.get("program_name"),
-                _START_SETTLE_S,
+                minutes,
+                temp_wire,
             )
             await self._send_command(
-                lambda p=program: self.client.update_desired(
-                    self.device.thing_name, steam_status=True, program=p
+                lambda p=program, m=minutes, w=temp_wire: self.client.update_desired(
+                    self.device.thing_name,
+                    steam_status=True,
+                    program=p,
+                    steam_time=m,
+                    steam_temp_wire=w,
                 )
             )
-            # The service returns here. Length and setpoint are applied in the
-            # background after the generator actually reports steaming.
             # Optimistic OFF is intentionally not done on stop: a local off the
             # generator ignored made the switch flip off and back on.
             self._store_desired_program(program)
             self._optimistic_status(STEAM_ON)
-            self._spawn(self._after_start)
             return
 
         self._command_gen += 1

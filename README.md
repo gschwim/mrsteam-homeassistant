@@ -27,7 +27,7 @@ supported by MrSteam / Feel Good Inc._
 
 ## Installation (HACS)
 
-Release **v0.1.11-gs1** of this fork
+Release **v0.1.12-gs1** of this fork
 ([gschwim/mrsteam-homeassistant](https://github.com/gschwim/mrsteam-homeassistant))
 waits 90 seconds after start before writing session length, and confirms a
 stop. It is not the copy in the HACS default store.
@@ -38,7 +38,7 @@ stop. It is not the copy in the HACS default store.
 2. In **HACS → Integrations**, open the menu and choose **Custom repositories**.
    Add `https://github.com/gschwim/mrsteam-homeassistant` with category
    **Integration**.
-3. Install **MrSteam iSteamX** and select release **v0.1.11-gs1**.
+3. Install **MrSteam iSteamX** and select release **v0.1.12-gs1**.
 4. Restart Home Assistant.
 5. If this is a new install, go to **Settings → Devices & Services → Add
    Integration → MrSteam iSteamX** and enter your MrSteam app **email** and
@@ -88,21 +88,13 @@ Practical implications:
 
 ## Session length and target temperature
 
-The generator ignores `appSteamTime` and `appSteamTemp` for about the first
-minute and a half after start. A steam block without `appSteamStatus: true` is
-treated as off. At 90 seconds the integration writes the real session length once. It does
-not write the target temperature until 15 seconds after that confirm read,
-because a shadow read knocks the wall unit offline and a command published
-in that window never arrives. Temperature is still one real value, not a
-neighbor. The first try matches the type of reported `deviceSteamTemp`
-(string or number). If it does not stick, the next try is 4-digit decimal
-and the last is 4-digit hex of the same raw number (`113 °F` → raw `810`,
-then `"0810"`, then `"032A"`). A miss waits 45 seconds between tries. That
-resend is a warning, so it shows in the default log. Changing session minutes or target temperature in the first 90
-seconds waits for that write. Later changes are sent the same way. A
-session-length or temperature write never includes `appSteamStatus`. Only the
-steam switch sends that. If you turn steam off, or a read shows the generator
-off, every deferred write is cancelled.
+A steam block without `appSteamStatus: true` is treated as off. Starting
+steam sends the program, the session length, and the target temperature in
+that one publish. There is no second write about 90 seconds later. Changing
+session minutes or target temperature while steam is running sends
+`appSteamStatus: true`, the selected program, and the new value. That write
+is not sent when the generator is off. Turning steam off, or a read that
+shows it off, cancels a queued settings write.
 
 Home Assistant hides INFO logs unless you raise this integration's logger.
 Mismatches are warnings and show up on their own. For the `t+` trace of each
