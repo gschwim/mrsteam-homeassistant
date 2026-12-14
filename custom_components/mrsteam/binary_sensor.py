@@ -12,6 +12,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntityDescription,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import MrSteamConfigEntry
@@ -46,9 +47,10 @@ BINARY_SENSORS: tuple[MrSteamBinaryDescription, ...] = (
         key="water",
         name="Generator water",
         icon="mdi:water",
-        # deviceSteamH20 (bool) reflects water in the generator's own tank, not a
-        # room sensor. Exact polarity (present vs low-water) unconfirmed, so we
-        # expose it directly rather than guessing an inversion.
+        entity_category=EntityCategory.DIAGNOSTIC,
+        # deviceSteamH20 (bool) is water at the generator, not a room sensor.
+        # pedantique leaves the polarity unconfirmed (present vs low-water) and
+        # does not tie it to the auto-flush. Exposed directly, no inversion.
         value_fn=lambda r: bool(r.get(R_STEAM_H20)),
     ),
 )
