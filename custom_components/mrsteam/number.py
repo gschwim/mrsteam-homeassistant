@@ -61,8 +61,8 @@ class MrSteamSessionMinutes(MrSteamEntity, RestoreNumber):
         last = await self.async_get_last_number_data()
         if last is None or last.native_value is None:
             return
+        # Restore only; never publish to the unit at startup.
         self.coordinator.restore_session_minutes(last.native_value)
-        self.coordinator.request_live_update()
 
     async def async_set_native_value(self, value: float) -> None:
         await self.coordinator.async_set_session_minutes(value)
@@ -93,8 +93,8 @@ class MrSteamTargetTemperature(MrSteamEntity, RestoreNumber):
         last = await self.async_get_last_number_data()
         if last is None or last.native_value is None:
             return
+        # Restore only; never publish to the unit at startup.
         self.coordinator.restore_target_temperature(last.native_value)
-        self.coordinator.request_live_update()
 
     async def async_set_native_value(self, value: float) -> None:
         await self.coordinator.async_set_target_temperature(value)
