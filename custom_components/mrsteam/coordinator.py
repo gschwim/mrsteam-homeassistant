@@ -57,6 +57,11 @@ _QUIET_AFTER_WRITE_S = 15
 _SECOND_LOOK_S = 10
 _RETRY_GAP_S = 45
 _MAX_ATTEMPTS = 3
+# The unit ignores appSteamTime until the generator is steaming and falls
+# back to its idle default (20 min). After an HA start, the first read that
+# shows steaming triggers one bundled status+program+time resend. A start
+# that never reports steaming stops waiting after this long.
+_RESEND_PENDING_MAX_S = 600
 
 
 def _whole_in_range(value: int | float, low: int, high: int, label: str) -> int:
@@ -102,6 +107,8 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._quiet_until = 0.0
         self._started_at: float | None = None
         self._last_shadow_read = 0.0
+        # (wanted minutes, monotonic start) set only by an HA-initiated start.
+        self._resend_pending: tuple[int, float] | None = None
 
     async def async_shutdown(self) -> None:
         """Cancel a pending confirm before the coordinator stops."""
@@ -193,8 +200,12 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Cancel deferred writes when a read shows steam off."""
         self._log_diag_changes(reported)
         status = reported.get(R_STEAM_STATUS)
-        if status in (None, STEAM_ON):
+        if status == STEAM_ON:
+            self._maybe_resend_after_steaming(reported)
             return
+        if status is None:
+            return
+        self._resend_pending = None
         if self._started_at is None and not self._followup_active():
             return
         _LOGGER.warning(
@@ -210,6 +221,52 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if task is not None and task is not current and not task.done():
             task.cancel()
             self._followup = None
+
+    def _maybe_resend_after_steaming(self, reported: dict[str, Any]) -> None:
+        """First read showing steaming after an HA start: resend the length once."""
+        pending = self._resend_pending
+        if pending is None or self._shutting_down():
+            return
+        wanted, started = pending
+        if time.monotonic() - started > _RESEND_PENDING_MAX_S:
+            _LOGGER.warning(
+                "%s %s resend time after steaming dropped; no steaming report "
+                "within %ss of the start",
+                self._stamp(),
+                self.device.name,
+                _RESEND_PENDING_MAX_S,
+            )
+            self._resend_pending = None
+            return
+        self._resend_pending = None
+        got = decode_hex_minutes(reported.get(R_STEAM_TIME))
+        if got == wanted:
+            _LOGGER.warning(
+                "%s %s steaming with deviceSteamTime=%s; %s min already applied, "
+                "no resend",
+                self._stamp(),
+                self.device.name,
+                reported.get(R_STEAM_TIME),
+                wanted,
+            )
+            return
+        _LOGGER.warning(
+            "%s %s resend time after steaming: deviceSteamTime=%s want %s min (%s); "
+            "sending appSteamStatus=true + program + appSteamTime",
+            self._stamp(),
+            self.device.name,
+            reported.get(R_STEAM_TIME),
+            wanted,
+            format_app_steam_time(wanted),
+        )
+        self._spawn(self._resend_time_after_steaming)
+
+    async def _resend_time_after_steaming(self, token: int) -> None:
+        # The read that showed steaming knocked the wall unit off AWS IoT;
+        # let it reconnect before publishing.
+        if not await self._wait_after_shadow_read(token):
+            return
+        await self._apply_minutes(self._session_minutes, token)
 
     def _log_shadow(self, why: str, reported: dict[str, Any]) -> None:
         _LOGGER.info(
@@ -525,7 +582,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 minutes,
             )
             return False
-        _LOGGER.info(
+        _LOGGER.warning(
             "%s %s write appSteamTime %s min (%s) with appSteamStatus=true and program",
             self._stamp(),
             self.device.name,
@@ -821,15 +878,17 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._mark_quiet(_POST_COMMAND_DELAY)
             minutes = self._session_minutes
             temp_wire = self._start_temp_wire()
-            _LOGGER.info(
+            _LOGGER.warning(
                 "%s %s write start appSteamStatus=true program=%s "
-                "appSteamTime=%s min appSteamTemp=%r",
+                "appSteamTime=%s min (%s) appSteamTemp=%r",
                 self._stamp(),
                 self.device.name,
                 program.get("program_name"),
                 minutes,
+                format_app_steam_time(minutes),
                 temp_wire,
             )
+            self._resend_pending = None
             await self._send_command(
                 lambda p=program, m=minutes, w=temp_wire: self.client.update_desired(
                     self.device.thing_name,
@@ -843,6 +902,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # generator ignored made the switch flip off and back on.
             self._store_desired_program(program)
             self._optimistic_status(STEAM_ON)
+            self._resend_pending = (minutes, time.monotonic())
             return
 
         self._command_gen += 1
@@ -856,6 +916,7 @@ class MrSteamCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._quiet_until = time.monotonic()
         self._started_at = None
+        self._resend_pending = None
         await self._send_command(
             lambda: self.client.update_desired(
                 self.device.thing_name, steam_status=False
